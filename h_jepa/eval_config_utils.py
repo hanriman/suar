@@ -4,9 +4,9 @@ import stable_worldmodel as swm
 
 
 def _is_hierarchical_solver(cfg: DictConfig) -> bool:
-    """Return True when eval config selects HierarchicalSolver."""
-    target = cfg.solver.get('_target_', '')
-    return str(target).endswith('HierarchicalSolver')
+    """Return True when eval config selects HierarchicalSolver or SuarSolver."""
+    target = str(cfg.solver.get('_target_', ''))
+    return target.endswith(('HierarchicalSolver', 'SuarSolver'))
 
 
 def _optional_int(value) -> int | None:

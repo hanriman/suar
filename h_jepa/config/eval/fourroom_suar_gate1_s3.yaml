@@ -1,0 +1,32 @@
+# FourRoom Distractors Gate 1 (0h training): Isolate asynchronous SuarSolver flares
+# and Fixed-Horizon L1 Progress Driver (H_fixed=2) on fixed-stride checkpoints.
+defaults:
+- fourroom_varclip_s3_l2
+- _self_
+
+solver:
+  _target_: suar_solver.SuarSolver
+
+suar_plan:
+  h_fixed: 2
+  h_cap: 12
+  dt_slider: 3.0
+  fallback_dt: 2.0
+  enable_trouble_fallback: false
+  alpha_arr: 0.75
+  surprise_kappa: 3.0
+  k_stall: 2
+  delta_prog: 0.02
+  max_chunk_elapsed: 10
+  gamma_mode: calibrated
+  every_step_replan: false
+  auto_calibrate: true
+  calibration_clips: 64
+  calibration_clip_frames: 16
+  calibration_dataset: null
+
+hierarchical_plan_config:
+  receding_horizon: 1
+  level1:
+    horizon: 2
+    pre_decay_horizon: 2

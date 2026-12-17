@@ -309,6 +309,92 @@ def _resolve_keys_to_merge(cfg: DictConfig, artifact: dict | None, requested_col
     return {k: v for k, v in raw_merge.items() if k in req_set}
 
 
+def _maybe_calibrate_suar_solver(cfg: DictConfig, model, solver) -> dict | None:
+    """Calibrate SuarSolver arrival radius, surprise threshold, and smooth-min gamma once."""
+    if model is None or solver is None:
+        return None
+    target = str(cfg.solver.get("_target_", "")) if "solver" in cfg else ""
+    if not target.endswith("SuarSolver"):
+        return None
+
+    from suar_solver import SuarSolver, calibrate_suar_thresholds
+    from torch.utils.data import DataLoader, Subset
+
+    if not isinstance(solver, SuarSolver):
+        return None
+
+    suar_plan = cfg.get("suar_plan", None) or {}
+    if not bool(suar_plan.get("auto_calibrate", True)):
+        return None
+
+    ds_spec = suar_plan.get("calibration_dataset", None) or cfg.eval.get("dataset_name", None)
+    if ds_spec in (None, "", "null"):
+        raise ValueError(
+            "suar_plan.calibration_dataset or eval.dataset_name must be set when "
+            "suar_plan.auto_calibrate=True."
+        )
+
+    ds_name, ds_dir = _resolve_eval_calibration_dataset_path(cfg, str(ds_spec))
+    artifact = getattr(model, "normalizer_artifact", None)
+    if artifact is None and cfg.get("policy", "random") not in (None, "random"):
+        artifact = _load_policy_normalizer_artifact(cfg)
+
+    uses_proprio = bool(
+        hasattr(model, "_level_uses_proprio") and model._level_uses_proprio(1)
+    )
+    requested_cols = ["pixels", "action"] + (["proprio"] if uses_proprio else [])
+    active_merges = _resolve_keys_to_merge(cfg, artifact, requested_cols)
+    keys_to_load = [c for c in requested_cols if c not in active_merges]
+    keys_to_cache = [c for c in keys_to_load if c != "pixels"]
+
+    action_block = int(cfg.hierarchical_plan_config.level1.get("action_block", 5))
+    max_frames = int(suar_plan.get("calibration_clip_frames", 16))
+    val_ds = swm.data.HDF5Dataset(
+        name=ds_name,
+        keys_to_load=keys_to_load,
+        keys_to_cache=keys_to_cache,
+        keys_to_merge=active_merges or None,
+        cache_dir=ds_dir,
+        level1={"frameskip": action_block, "num_steps": 4},
+        variable_length=True,
+        max_level1_frames=max_frames,
+        min_level1_frames=4,
+    )
+    if artifact is not None:
+        extra_transforms = [
+            get_column_normalizer_from_artifact(artifact, col, col)
+            for col in requested_cols
+            if col != "pixels" and col in artifact.get("stats", {})
+        ]
+        if extra_transforms:
+            val_ds.transform = Compose(*extra_transforms)
+
+    max_clips = int(suar_plan.get("calibration_clips", 64))
+    n_select = min(max_clips, len(val_ds))
+    gen = torch.Generator().manual_seed(int(cfg.get("seed", 42)))
+    indices = torch.randperm(len(val_ds), generator=gen)[:n_select].tolist()
+    val_loader = DataLoader(
+        Subset(val_ds, indices),
+        batch_size=min(32, max(1, len(indices))),
+        shuffle=False,
+        drop_last=False,
+        num_workers=0,
+        pin_memory=False,
+    )
+    cal = calibrate_suar_thresholds(
+        model,
+        val_loader,
+        alpha_arr=solver.alpha_arr,
+        surprise_kappa=solver.surprise_kappa,
+        max_clips=n_select,
+        normalize_batch=_normalize_uint8_eval_calibration_batch,
+    )
+    solver.set_calibration(cal)
+    cal_dict = cal.to_dict()
+    print(f"Calibrated Suar thresholds: {cal_dict}")
+    return cal_dict
+
+
 def _build_policy(
     cfg: DictConfig,
     process: dict,
@@ -457,7 +543,7 @@ def _run_chunked_eval(
         s for i, s in enumerate(all_chunk_starts) if (i % num_shards) == shard_idx
     ]
 
-    policy, gens = None, []
+    policy, gens, suar_cal = None, [], None
     for start in assigned_starts:
         path = chunk_paths[start]
         if path.exists():
@@ -467,6 +553,7 @@ def _run_chunked_eval(
             if model is None and cfg.get("policy", "random") != "random":
                 model = load_model(cfg, None)
             policy = _build_policy(cfg, process, transform, model=model)
+            suar_cal = _maybe_calibrate_suar_solver(cfg, model, getattr(policy, "solver", None))
             solver = getattr(policy, "solver", None)
             gens = [
                 (s.torch_gen, s.torch_gen.initial_seed())
@@ -497,6 +584,8 @@ def _run_chunked_eval(
             metrics["evaluation_time"] = time.time() - t0
         finally:
             world.close()
+        if suar_cal is not None:
+            metrics["suar_calibration"] = suar_cal
         metrics["solve_records"] = pop_solve_records(getattr(policy, "solver", None))
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(_serialize_metrics(metrics)))
@@ -530,6 +619,10 @@ def _run_chunked_eval(
         "evaluation_time": sum(c["evaluation_time"] for c in chunks),
         "chunk_size": chunk_size,
     }
+    for c in chunks:
+        if c.get("suar_calibration") is not None:
+            metrics_to_save["suar_calibration"] = c["suar_calibration"]
+            break
     _atomic_write_text(results_dir / "metrics.yaml", OmegaConf.to_yaml(metrics_to_save))
     print(metrics_to_save)
     solve_records = [r for c in chunks for r in c["solve_records"]]
@@ -585,11 +678,14 @@ def run_planning_eval(
         )
 
     world = swm.World(**world_cfg, image_shape=image_shape)
+    suar_cal = None
     try:
         if not dump_eval_only:
             if model is None and cfg.get("policy", "random") != "random":
                 model = load_model(cfg, None)
         policy = _build_policy(cfg, process, transform, model=model)
+        if not dump_eval_only:
+            suar_cal = _maybe_calibrate_suar_solver(cfg, model, getattr(policy, "solver", None))
         world.set_policy(policy)
 
         start_time = time.time()
@@ -640,6 +736,8 @@ def run_planning_eval(
 
     metrics_to_save = _serialize_metrics(metrics)
     metrics_to_save["evaluation_time"] = end_time - start_time
+    if suar_cal is not None:
+        metrics_to_save["suar_calibration"] = suar_cal
 
     metrics_path = resolved_results_dir / "metrics.yaml"
     metrics_path.write_text(OmegaConf.to_yaml(metrics_to_save))
