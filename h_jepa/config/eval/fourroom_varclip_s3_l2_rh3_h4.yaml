@@ -1,0 +1,11 @@
+# FourRoom Distractors Control Sweep (stride=3, receding_horizon=3, L1 horizon=4).
+# Lower-budget point (~13 L2 calls/ep, matched L1 horizon=4) for success-vs-budget Pareto.
+defaults:
+- fourroom_varclip_s3_l2
+- _self_
+
+hierarchical_plan_config:
+  receding_horizon: 3
+  level1:
+    horizon: 4
+    pre_decay_horizon: 4

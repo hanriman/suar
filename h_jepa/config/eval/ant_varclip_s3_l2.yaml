@@ -1,0 +1,9 @@
+# Visual AntMaze Arm 1b (stride=3): Matched 2-level eval (L1 covers 3-tick subgoal span).
+defaults:
+- ant_varclip_l2
+- _self_
+
+hierarchical_plan_config:
+  level1:
+    horizon: 3
+    pre_decay_horizon: 3

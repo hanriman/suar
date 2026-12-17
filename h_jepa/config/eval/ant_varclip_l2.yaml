@@ -1,0 +1,12 @@
+# Visual AntMaze Arm 1b: Matched 2-level eval for Variable-Clip Fixed-Stride H-JEPA.
+defaults:
+- ant_l2
+- _self_
+
+solver:
+  solvers:
+    level2:
+      num_samples: 100
+
+hierarchical_plan_config:
+  receding_horizon: 1

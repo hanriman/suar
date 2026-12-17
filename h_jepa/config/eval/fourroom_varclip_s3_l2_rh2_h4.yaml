@@ -1,0 +1,11 @@
+# FourRoom Distractors Control Sweep (stride=3, receding_horizon=2, L1 horizon=4).
+# Compute-matched to NadiJEPA L2 (~19 L2 calls/ep and matched L1 horizon=4).
+defaults:
+- fourroom_varclip_s3_l2
+- _self_
+
+hierarchical_plan_config:
+  receding_horizon: 2
+  level1:
+    horizon: 4
+    pre_decay_horizon: 4

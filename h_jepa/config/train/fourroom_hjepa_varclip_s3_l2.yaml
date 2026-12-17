@@ -1,0 +1,12 @@
+# FourRoom Distractors Arm 1b (stride=3): Fixed-Stride s2=3 + Variable-Clip Loader (T1=16 -> 6 L2 states / 5 transitions).
+defaults:
+- fourroom_hjepa_varclip_l2
+- _self_
+
+output_model_name: fourroom_hjepa_varclip_s3_l2
+
+planning_eval:
+  config_name: fourroom_varclip_s3_l2
+
+level2:
+  stride: 3

@@ -1,0 +1,61 @@
+# OGBench Cube Arm 1b: Fixed-Stride H-JEPA (L=3) + Variable-Length Clip Loader (T1=24, 0% rejection).
+defaults:
+- cube_hjepa_l3
+- _self_
+
+output_model_name: cube_hjepa_varclip_l3
+
+data:
+  dataset:
+    variable_length: true
+    max_level1_frames: 24
+    min_level1_frames: 4
+    clip_start_stride: 3
+
+trainer:
+  precision: auto
+
+optimizer:
+  type: AdamW
+  lr: 8.0e-05
+  weight_decay: 0.001
+  warmup_ratio: 0.01
+
+planning_eval:
+  config_name: cube_varclip_l3
+
+level1:
+  lr: 8.0e-05
+  encoder:
+    projector:
+      norm: batchnorm
+  predictor:
+    max_seq_len: 32
+    use_rope: true
+    projector:
+      norm: batchnorm
+
+level2:
+  lr: 1.5e-05
+  action_encoder:
+    final_ln: false
+    d_model: 128
+    nhead: 4
+    dropout: 0.0
+  predictor:
+    max_seq_len: 32
+    use_rope: true
+    projector:
+      norm: batchnorm
+
+level3:
+  action_encoder:
+    final_ln: false
+    d_model: 128
+    nhead: 4
+    dropout: 0.0
+  predictor:
+    max_seq_len: 32
+    use_rope: true
+    projector:
+      norm: batchnorm

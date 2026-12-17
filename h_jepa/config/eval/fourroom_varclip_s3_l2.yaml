@@ -1,0 +1,9 @@
+# FourRoom Distractors Arm 1b (stride=3): Matched 2-level eval (L2_h=12 * s2=3 * 5 = 180 env-step reach).
+defaults:
+- fourroom_varclip_l2
+- _self_
+
+hierarchical_plan_config:
+  level1:
+    horizon: 3
+    pre_decay_horizon: 3
