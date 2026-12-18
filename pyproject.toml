@@ -54,7 +54,7 @@ train = [
 
 pusht = [
     "pygame",
-    "pymunk",
+    "pymunk==7.3.0",  # Munk2D 2.0.1 (paper-era); 7.4.0 bumps Munk2D to 2.4.1 and changes Push-T dynamics
     "shapely",
     "opencv-python-headless",
     "imageio",
@@ -65,7 +65,7 @@ env = [
     "mujoco==3.14.0",  # mujoco versions change episode outcomes (Cube, AntMaze)
     "dm_control==1.0.47",
     "pygame",
-    "pymunk",
+    "pymunk==7.3.0",  # Munk2D 2.0.1 (paper-era); 7.4.0 bumps Munk2D to 2.4.1 and changes Push-T dynamics
     "shapely",
     "ogbench==1.2.1",
     "minigrid",

@@ -699,3 +699,18 @@ def test_suar_gate1_eval_configs_hydra_compose(config_name: str, expected_goal_s
     assert solver.dt_slider == 3.0
     assert solver.enable_trouble_fallback is False
     assert solver.h_fixed == 2
+
+
+def test_suar_pusht_calibration_dataset_and_eval_environment_provenance(tmp_path):
+    import importlib.metadata
+    import json
+    from planning_eval import save_eval_environment
+
+    assert importlib.metadata.version("pymunk") == "7.3.0"
+    pusht_cfg = load_eval_config(config_name="pusht_suar_gate1_s3")
+    assert pusht_cfg.suar_plan.calibration_dataset == "pusht_expert_val"
+
+    env_path = save_eval_environment(tmp_path, pusht_cfg)
+    payload = json.loads(env_path.read_text())
+    assert payload["packages"]["pymunk"] == "7.3.0"
+    assert payload["packages"]["torch"] == "2.7.1"

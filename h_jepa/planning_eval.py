@@ -1,4 +1,8 @@
+import hashlib
+import importlib.metadata
+import json
 import os
+import platform
 import shlex
 import subprocess
 import sys
@@ -141,6 +145,95 @@ def save_eval_config(results_dir: Path, cfg: DictConfig) -> Path:
     config_path = results_dir / "eval_config.yaml"
     _atomic_write_text(config_path, OmegaConf.to_yaml(cfg, resolve=True))
     return config_path
+
+
+_EVAL_ENV_PACKAGES = (
+    "torch",
+    "torchvision",
+    "torchaudio",
+    "transformers",
+    "pymunk",
+    "pygame",
+    "mujoco",
+    "dm-control",
+    "ogbench",
+    "gymnasium",
+    "numpy",
+    "scipy",
+    "h5py",
+    "omegaconf",
+    "hydra-core",
+    "stable-pretraining",
+    "h-jepa",
+)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _file_fingerprint(path: Path) -> dict:
+    return {
+        "path": str(path),
+        "bytes": int(path.stat().st_size),
+        "sha256": _sha256_file(path),
+    }
+
+
+def save_eval_environment(
+    results_dir: Path,
+    cfg: DictConfig | None = None,
+) -> Path:
+    """Persist exact eval runtime versions and artifact fingerprints."""
+    versions = {}
+    for name in _EVAL_ENV_PACKAGES:
+        try:
+            versions[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            versions[name] = None
+
+    cuda_available = bool(torch.cuda.is_available())
+    provenance = generation_provenance()
+    environment = {
+        "python_version": platform.python_version(),
+        "python_implementation": platform.python_implementation(),
+        "platform": platform.platform(),
+        "machine": platform.machine(),
+        "torch": getattr(torch, "__version__", None),
+        "torch_cuda": getattr(torch.version, "cuda", None),
+        "cuda_available": cuda_available,
+        "cuda_device_count": int(torch.cuda.device_count()) if cuda_available else 0,
+        "cuda_device_name": torch.cuda.get_device_name(0) if cuda_available else None,
+        "packages": versions,
+        "git_commit": provenance["git_commit"],
+        "git_dirty_files": provenance["git_dirty_files"],
+        "command": provenance["command"],
+        "generated_at": provenance["generated_at"],
+    }
+
+    if cfg is not None:
+        policy = cfg.get("policy", None)
+        if policy and policy != "random":
+            policy_path = resolve_model_checkpoint_path(str(policy))
+            if policy_path.is_file():
+                environment["checkpoint"] = _file_fingerprint(policy_path)
+                normalizer_path = policy_path.parent / NORMALIZER_ARTIFACT_FILENAME
+                if normalizer_path.is_file():
+                    environment["normalizer"] = _file_fingerprint(normalizer_path)
+
+        eval_trajs = cfg.get("load_eval_trajs_path", None)
+        if eval_trajs:
+            eval_trajs_path = _resolve_existing_path(eval_trajs)
+            if eval_trajs_path.is_file():
+                environment["eval_trajs"] = _file_fingerprint(eval_trajs_path)
+
+    env_path = results_dir / "eval_environment.json"
+    _atomic_write_text(env_path, json.dumps(environment, indent=2, sort_keys=True) + "\n")
+    return env_path
 
 
 def resolve_results_dir(
@@ -640,6 +733,7 @@ def run_planning_eval(
     resolved_results_dir = resolve_results_dir(cfg, results_dir)
     resolved_results_dir.mkdir(parents=True, exist_ok=True)
     save_eval_config(resolved_results_dir, cfg)
+    save_eval_environment(resolved_results_dir, cfg)
 
     cfg.world.max_episode_steps = 2 * cfg.eval.eval_budget
     world_cfg = OmegaConf.create(OmegaConf.to_container(cfg.world, resolve=True))

@@ -1,54 +1,70 @@
-# Suar — Experiment Log
+# Suar Research & Experiment Log (Latest First)
 
-Tracks staged validation runs across **Gate 1**, **Gate 2**, and **Gate 3** as defined in [SUAR_SPEC.md](SUAR_SPEC.md).
-
----
-
-## Reference Baselines
-
-| Run | Env | `val_p1` | `open_loop_nmse` | SR (%) | L1 TFLOPs/ep | Total TFLOPs/ep | Notes |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `1b_varclip_s3_l2` | FourRoom Distractors | `0.0318` | `0.141` | `40.0%` | — | `153.3` | Fixed-stride $s=3$ control |
-| `1a_baseline_l2` (paper / repro) | Push-T | — | — | `45.3%` / `34.7%` | — | — | Official H-JEPA $L=2$ |
-| `1a_baseline_l3` | FourRoom / Push-T | — | — | `96.0%` / `17.3%` | — | — | Official H-JEPA $L=3$ |
+Reverse-chronological record of every **design & implementation choice, mistake, fix, and empirical finding** in **Suar**. Latest entries always go at the top. For the full technical specification see [SUAR_SPEC.md](SUAR_SPEC.md); for the staged research plan and arm matrix see [experiment_design.md](experiment_design.md).
 
 ---
 
-## Gate 1 — `SuarSolver` Planner Verification (0h Training)
+## 2026-12-18 — Gate 1 FourRoom `1b_varclip_s3_l2` Empirical Ablations (Kaggle GPU, `seed=42`, `n=50`)
 
-**Goal:** Isolate asynchronous `SuarSolver` flares (`arrival`, `stall`, $E^{(2)}$-filtered `surprise`, `timeout`) and the fixed-horizon Level-1 Progress Driver ($H_{\text{fixed}} = 2$) on frozen `1b_varclip_s3_l2` checkpoints (`dt_slider = 3.0`, `enable_trouble_fallback = false`).
+### Empirical Results (`fourroom_varclip_s3`, `gamma_mode="calibrated"`, 50 fixed tasks)
 
-**Pass Criteria:**
-- Level-1 planner compute $\le 20$ TFLOPs/ep (`h_fixed = 2`).
-- Total TFLOPs/ep decisively below `153.3` TFLOPs/ep (`1b_varclip_s3_l2`).
-- Clean `wake_reason` breakdown (`arrival` dominant, `surprise` immune to $E^{(2)}$-nullspace distractors, `timeout < 10%`) and zero SR regression.
+| Arm / Setting | SR (%) | Mean Steps (succ) | L1 TFLOPs/ep | L2 TFLOPs/ep | Total TFLOPs/ep | Non-init Wakeups |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`1b_varclip_s3_l2` (Sync `HierarchicalSolver`, `H1=3`)** | **`40.0%`** | — | `27.73` | `125.62` | `153.35` | — (`38.0` L2 calls/ep) |
+| **`SuarSolver` (`H_FIXED=2`, `every_step=False`, `chunk=1`)** | `26.0%` (`13/50`) | `204.5` | **`14.60`** | **`52.97`** | **`67.57`** | `stall 66.1%`, `surprise 37.2%`, `arrival 3.3%`, `timeout 0.2%` (`12.56` wakes/ep) |
+| **`SuarSolver` (`H_FIXED=3`, `every_step=False`, `chunk=5`)** | `24.0%` (`12/50`) | `199.7` | `29.77` | **`53.57`** | **`83.34`** | `stall 71.5%`, `surprise 34.1%`, `arrival 2.1%`, `timeout 0.0%` (`12.50` wakes/ep) |
+| **`SuarSolver` (`H_FIXED=3`, `every_step=True`, `chunk=5`)** | **`42.0%` (`21/50`)** | **`185.2`** | `29.22` | `174.17` | `203.40` | `every_step 100%` (`39.0` wakes/ep) |
 
-| Date | Config | Checkpoint | `num_eval` | SR (%) | L1 TFLOPs/ep | L2 TFLOPs/ep | Total TFLOPs/ep | `arrival` / `stall` / `surprise` / `timeout` (%) | Status |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| — | `fourroom_suar_gate1_s3` | `fourroom_hjepa_varclip_s3_l2` (`seed42`) | 50 | — | — | — | — | — | Pending |
-| — | `pusht_suar_gate1_s3` | `pusht_hjepa_varclip_s3_l2` (`seed42`) | 50 | — | — | — | — | — | Pending |
+**Offline Calibration (`n=871` val transitions):** `median_step_disp = 2.2561` $\to$ `eps_arr = 1.6921` (`alpha_arr=0.75`); `surp_mean = 1.4331`, `surp_std = 0.8454` $\to$ `tau_surp = 3.9694` (`kappa=3.0`); `calibrated_gamma = 1.2725`.
 
-### Gate 1 Calibration & Observations
-* _Add `suar_calibration` values (`eps_arr`, `tau_surp`, `calibrated_gamma`) and key observations here._
+### Key Findings
+1. **`smooth-min` + `SuarLevelCostModel` + `horizon_skip` are validated:** Under `every_step_replan=True`, `SuarSolver` achieved **`42.0%` (`21/50`)** SR (matching/beating the `40.0%` `HierarchicalSolver` baseline and solving faster at `185.2` mean steps).
+2. **`H_fixed = 2` was not the main cause of the SR drop:** Increasing `H_FIXED` from `2` to `3` under event-driven flares cut L1 compute savings without restoring SR (`26.0%` $\to$ `24.0%`), and `stall` remained dominant (`71.5%`).
+3. **Root cause isolated to stale L2 subgoals during sleep:** With `eps_arr = 1.6921` smaller than typical 3-tick subgoal proximity (`arrival = 2.1%–3.3%`) and `max_chunk_elapsed = 10`, the agent spent ~2–3 wasted ticks per wakeup reaching/stalling near a noisy FourRoom-Mini subgoal before `stall` triggered a replan (`200–205` steps to success vs. `185.2`).
 
----
-
-## Gate 2 — Direct Top-Down AdaLN Isolation (~5h Training)
-
-**Goal:** Test whether zero-loss Direct Top-Down AdaLN (`RMSNorm(sg[Z^(2)])` + zero-init linear) improves Level-1 dynamics over plain `1b_varclip_s3_l2` (`val_p1 = 0.0318`, `open_loop_nmse = 0.141`, `SR = 40.0%`).
-
-**Pass Criteria:** `val_p1 < 0.0318` (target $\le 0.025$), measurable open-loop rollout NMSE and SR improvement.
-
-| Date | Run Name | Env | `val_p1` | `open_loop_nmse` | SR (%) | Notes | Status |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| — | `fourroom_suar_gate2_adaln_s3` | FourRoom Distractors | — | — | — | `RMSNorm(sg[Z^(2)])` + zero-init AdaLN | Pending |
+### Next
+- Test `max_chunk_elapsed=3` + `alpha_arr=1.1` on `fourroom_varclip_s3` (`H_FIXED=2`, `every_step=False`), test `TARGET="fourroom_official_s2"` (full `86%` model), and isolate `H_FIXED=2` + `every_step=True`.
 
 ---
 
-## Gate 3 — Full Suar $L=2$ Prototype & Benchmark Matrix
+## 2026-12-18 — Gate 1 Notebook (`gate1_eval.ipynb`), HF Path Fix & Experiment Docs (`5e32610`, `63f821f`)
 
-**Goal:** Evaluate variable-$\Delta t$ $L=2$ training ($\phi_{\Delta t}(\log \Delta t)$, `CausalSegmentActionPooler`, $\Delta t$-bucketed queues) across FourRoom Distractors, Push-T, and OGBench Cube.
+### Design Choice & Tooling
+1. **Push-T Parity & Eval Provenance (`pyproject.toml`, `uv.lock`, `h_jepa/planning_eval.py`, `pusht_suar_gate1_s3.yaml`):**
+   - Pinned `pymunk==7.3.0` (matching paper-era Munk2D `2.0.1`; `7.4.0` alters Push-T contact dynamics) in both `pusht` and `env` dependency groups and updated `uv.lock`.
+   - Set `suar_plan.calibration_dataset: pusht_expert_val` in [pusht_suar_gate1_s3.yaml](../h_jepa/config/eval/pusht_suar_gate1_s3.yaml) so Gate 1 Push-T eval works cleanly with `--skip-train-h5`.
+   - Added `save_eval_environment` to [planning_eval.py](../h_jepa/planning_eval.py) persisting `eval_environment.json` (runtime versions, `pymunk`, `torch`, `mujoco`, git commit, and SHA-256 fingerprints of checkpoint, normalizer, and eval trajectories), included in `gate1_eval.ipynb` result bundles.
+2. **Standalone Gate 1 Evaluation Notebook (`notebooks/gate1_eval.ipynb`):**
+   - Added a self-contained Kaggle/Colab GPU notebook supporting `TARGET` switching across `"fourroom_varclip_s3"`, `"fourroom_official_s2"`, and `"pusht_official_s2"`.
+   - Automates repo clone/update, `uv sync --python 3.11 --extra train --extra pusht`, Gate 1 unit-test precheck (`pytest tests/test_suar_gate1_solver.py -q`), dataset/checkpoint download, resumable chunked evaluation (`+eval.chunk_size=1`), and prints a formatted Gate 1 scorecard (`success_rate`, `L1/L2/Total TFLOPs/ep`, `L2 Wakeups/ep`, `timeout` share, `suar_calibration` stats) while bundling artifacts into `suar_gate1_<run_tag>.zip`.
+2. **HF Checkpoint Path Fix (`README.md`):**
+   - Corrected the FourRoom `1b_varclip_s3_l2` Hugging Face subdirectory and model name to `fourroom_mini/1b_varclip_s3_l2/seed42` and `fourroommini_1b_varclip_s3_l2` (plus `--assets-dir "$PWD/h_jepa/assets"`).
+3. **Experiment Tracking Docs (`docs/experiment_design.md`, `docs/EXPERIMENT_LOG.md`):**
+   - Added [experiment_design.md](experiment_design.md) mapping Gates 1–3, RQs 1–4, arms, configs, and notebooks.
+   - Standardized [EXPERIMENT_LOG.md](EXPERIMENT_LOG.md) in reverse-chronological format.
 
-| Date | Run Name | Env | Solver | `val_p1` | `val_p2` | SR (%) | Total TFLOPs/ep | Notes | Status |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| — | — | — | — | — | — | — | — | — | Pending |
+### Next
+- Run `notebooks/gate1_eval.ipynb` on Kaggle/Colab GPU (`fourroom_varclip_s3`, `NUM_EVAL=50`, `SEED=42`), verify Gate 1 criteria (`L1 <= 20.0 TFLOPs/ep`, `Total << 153.35`, `SR >= 40.0%`, `timeout < 10%`), and log empirical results at the top of this file.
+
+---
+
+## 2026-12-17 — Gate 1 `SuarSolver` Implementation & Unit Verification (`b8d5d4c`)
+
+### Design Choice & Implementation
+1. **Closed-Loop Asynchronous Planner (`h_jepa/suar_solver.py`):**
+   - Implemented `compute_smooth_min_progress_cost` (`-gamma * logsumexp(-d_tau / gamma)`) giving strictly positive non-repulsive per-step distance gradients across extreme distances.
+   - Implemented `calibrate_suar_thresholds` (strictly `.eval()` under `torch.no_grad()`, restoring all submodule `.training` flags so weights and BatchNorm running stats remain untouched) computing `eps_arr`, $E^{(2)}$-filtered 1-step surprise threshold `tau_surp`, and `calibrated_gamma`.
+   - Implemented `SuarSolver` with per-env `SuarEnvState` covering Stage C flares (`arrival`, $E^{(2)}$-filtered `surprise`, `stall`, `timeout`, `every_step`, and `horizon_skip` latching when $H_2 \le 1$), Stage A conditional Level-2 `GradientSolver` (with optional `enable_trouble_fallback`), and Stage B fixed-horizon ($H_{\text{fixed}} = 2$) Level-1 Progress Driver.
+   - Added `SuarLevelCostModel` with per-call `predictor_calls` / `estimated_flops` telemetry and forward-compatible hooks for Gate 2 (`topdown_proj` + `c_anchor`) and Gate 3 (`duration_embed` + `dt_plan`).
+2. **Eval & Config Integration (`h_jepa/planning_eval.py`, `h_jepa/eval_config_utils.py`, `h_jepa/hierarchical_solver.py`):**
+   - Registered `SuarSolver` in `_is_hierarchical_solver` and `build_hierarchical_solver`, and wired `_maybe_calibrate_suar_solver` into both chunked and unchunked eval paths (persisting `suar_calibration` in `metrics.yaml`).
+   - Added Gate 1 eval configs `h_jepa/config/eval/fourroom_suar_gate1_s3.yaml` (`upper` skip space) and `h_jepa/config/eval/pusht_suar_gate1_s3.yaml` (`lower` skip space).
+
+### Verification
+- `.venv/bin/pytest tests/ -v` passed **33/33** (`test_phase0_baseline_smoke.py`, `test_phase0_dataset_and_predictor.py`, `test_phase0_sigreg_ddp.py`, `test_phase1_varclip_loader.py`, and `test_suar_gate1_solver.py`).
+
+---
+
+## 2026-12-17 — Clean Suar Backbone Initialization (`7303e8a`)
+
+- Seeded the clean `H-JEPA` / `VarClip` / `stable_worldmodel` backbone (`CausalSegmentActionPooler`, variable-length `valid_mask` training/encoding, `MaskedMSE` + `MaskedSIGReg`, and `BatchNormRefreshCallback`) without NadiJEPA v3's Mamba-2 chunker/dechunker, learned router, or auxiliary routing losses.

@@ -23,7 +23,7 @@ suar_plan:
   auto_calibrate: true
   calibration_clips: 64
   calibration_clip_frames: 16
-  calibration_dataset: null
+  calibration_dataset: pusht_expert_val
 
 hierarchical_plan_config:
   receding_horizon: 1
