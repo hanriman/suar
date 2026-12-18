@@ -710,7 +710,16 @@ def test_suar_pusht_calibration_dataset_and_eval_environment_provenance(tmp_path
     pusht_cfg = load_eval_config(config_name="pusht_suar_gate1_s3")
     assert pusht_cfg.suar_plan.calibration_dataset == "pusht_expert_val"
 
+    ckpt_path = tmp_path / "dummy_object.ckpt"
+    ckpt_path.write_bytes(b"ckpt-bytes")
+    norm_path = tmp_path / "normalizer.pt"
+    norm_path.write_bytes(b"norm-bytes")
+    pusht_cfg.policy = str(ckpt_path)
+    pusht_cfg.cache_dir = str(tmp_path)
+
     env_path = save_eval_environment(tmp_path, pusht_cfg)
     payload = json.loads(env_path.read_text())
     assert payload["packages"]["pymunk"] == "7.3.0"
     assert payload["packages"]["torch"] == "2.7.1"
+    assert payload["checkpoint"]["bytes"] == len(b"ckpt-bytes")
+    assert payload["normalizer"]["bytes"] == len(b"norm-bytes")

@@ -218,7 +218,14 @@ def save_eval_environment(
     if cfg is not None:
         policy = cfg.get("policy", None)
         if policy and policy != "random":
-            policy_path = resolve_model_checkpoint_path(str(policy))
+            try:
+                cache_dir = cfg.get("cache_dir", None)
+            except Exception:
+                cache_dir = None
+            try:
+                policy_path = resolve_model_checkpoint_path(str(policy), cache_dir)
+            except FileNotFoundError:
+                policy_path = Path(str(policy)).expanduser()
             if policy_path.is_file():
                 environment["checkpoint"] = _file_fingerprint(policy_path)
                 normalizer_path = policy_path.parent / NORMALIZER_ARTIFACT_FILENAME
