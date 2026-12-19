@@ -15,7 +15,9 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 
 - **Training health:** Clean monotonic drop at every epoch (`val_p1`: `0.2218 → 0.1588 → 0.0819 → 0.0691`; `val_p2`: `0.2067 → 0.1951 → 0.1232 → 0.1086`) with ordered per-$\Delta t$ MSE and lower total `loss_l2` than `1b_varclip_s3`.
 - **Root cause of `10.0%` SR (`p = 0.0013` vs `1b`):** **`88.6%` (`906/1,023`)** of per-env L2 wakeups locked onto `dt_plan = 2.0` (`stall+timeout` co-fired at tick 2 with `max_chunk_elapsed="auto"` + `k_stall=2`). At `dt=2.0`, `H_cap=12` only spans `12 × 2 = 24` ticks (`120` env steps), leaving L2 blind to cross-room goals (~`180` steps).
-- **Fix:** Set `enable_trouble_fallback: false` by default in `fourroom_suar_l2.yaml` and `pusht_suar_l2.yaml` so `suar_l2` is evaluated cleanly at fixed `dt_slider` first. Re-eval of the live `suar_l2` checkpoint at `dt=3.0` (`enable_trouble_fallback=false`) is running now.
+- **Fix:** Set `enable_trouble_fallback: false` by default in `fourroom_suar_l2.yaml` and `pusht_suar_l2.yaml` so `suar_l2` is evaluated cleanly at fixed `dt_slider` first.
+- **Follow-up re-eval (`eval_suar_dt3_nofallback`, `100%` at `dt_plan=3.0`, `enable_trouble_fallback=false`, `max_chunk_elapsed=3`, `alpha_arr=1.1`):** **`SR = 4.0%` (`2/50`)** (`85.63` TFLOPs/ep = `17.24` L1 + `68.40` L2, `16.42` wakes/ep, `arr 9.9%`, `stall 58.1%`, `surp 5.1%`, `ref 49.3%`, `eval_time=116.3m`; McNemar vs `1b_varclip_s3` `19` vs `0`, `p < 1e-5`).
+- **Updated conclusion:** Removing the `dt=2.0` lock-in did **not** recover SR. The gap vs `1b_varclip_s3` (`38.0%`) stems from the trained `suar_l2` model itself (`val_p1 = 0.0691` vs `0.0486` [`+42%`], `val_p2(dt=3) = 0.1121` vs `0.0795` [`+41%`], `surp_mean = 2.39` vs `1.90`, and `L2_it = 35.7` vs `45.9` early-stopping in `GradientSolver`) at the `250k / 4 ep` budget.
 
 ---
 
