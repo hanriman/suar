@@ -356,11 +356,32 @@ class HJEPA(nn.Module):
 					if f"{output_name}_0" in l_out:
 						level_info[f"{output_name}_{level}"] = l_out[f"{output_name}_0"]
 
-				# Pool variable-length L1 action segments in one fused causal SDPA pass
-				a_chk, _ = jepa.action_encoder(
-					level_info["action_1"], b_mask, t_idx, chunk_mask
-				)
+				# Pool variable-length L1 action segments via CausalSegmentActionPooler or SequenceEncoder
+				from models.encoders.seq_encoder import CausalSegmentActionPooler
+
 				trans_mask_2 = chunk_mask[:, :-1] & chunk_mask[:, 1:]
+				a1 = level_info["action_1"]
+				if isinstance(jepa.action_encoder, CausalSegmentActionPooler):
+					a_chk, _ = jepa.action_encoder(a1, b_mask, t_idx, chunk_mask)
+				else:
+					# Gather each variable-length segment [t_k, t_{k+1}) into (B, K-1, dt_max, d_a1)
+					dt_max = int(span_cfg.get("dt_max", 4))
+					B_a, T_a, D_a = a1.shape
+					K_tr = t_idx.size(1) - 1
+					if K_tr <= 0:
+						a_chk = a1.new_zeros((B_a, 0, int(jepa.action_encoder.output_dim)))
+					else:
+						offsets = torch.arange(dt_max, device=a1.device, dtype=torch.long).view(1, 1, dt_max)
+						seg_idx = (t_idx[:, :-1].unsqueeze(-1) + offsets).clamp(min=0, max=max(0, T_a - 1))
+						seg_a = a1.gather(
+							1, seg_idx.reshape(B_a, K_tr * dt_max).unsqueeze(-1).expand(-1, -1, D_a)
+						).reshape(B_a, K_tr, dt_max, D_a)
+						# True = padding for SequenceEncoder; keep col 0 unmasked on dead rows to avoid NaN softmax
+						pad_mask = offsets >= dt.unsqueeze(-1)
+						all_pad = pad_mask.all(dim=-1, keepdim=True)
+						pad_mask = pad_mask & ~all_pad
+						a_chk = jepa.action_encoder(seg_a, padding_mask=pad_mask)
+						a_chk = a_chk * trans_mask_2.to(dtype=a_chk.dtype).unsqueeze(-1)
 				dt_queues = getattr(self, "dt_action_queues", None)
 				if self.training and dt_queues is not None and a_chk.size(1) > 0:
 					dt_queues.update(a_chk, dt, valid_mask=trans_mask_2)

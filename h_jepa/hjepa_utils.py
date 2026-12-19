@@ -744,12 +744,21 @@ def create_world_model(cfg):
 
         if int(cfg.num_levels) != 2:
             raise ValueError("suar.variable_dt=True currently requires cfg.num_levels == 2.")
-        if str(cfg.level2.get("action_encoder", {}).get("type", "sequence")) != "causal_segment":
+        ae_type = str(cfg.level2.get("action_encoder", {}).get("type", "sequence"))
+        if ae_type not in ("causal_segment", "sequence"):
             raise ValueError(
-                "suar.variable_dt=True requires level2.action_encoder.type == 'causal_segment'."
+                "suar.variable_dt=True requires level2.action_encoder.type in "
+                f"('causal_segment', 'sequence'), got {ae_type!r}."
             )
         dt_min = int(suar_cfg.get("dt_min", 2))
         dt_max = int(suar_cfg.get("dt_max", 4))
+        if ae_type == "sequence":
+            max_chunk = int(cfg.level2.get("action_encoder", {}).get("max_chunk", 0))
+            if max_chunk < dt_max:
+                raise ValueError(
+                    f"level2.action_encoder.max_chunk={max_chunk} must be >= suar.dt_max={dt_max} "
+                    "for SequenceEncoder under suar.variable_dt=True."
+                )
         raw_weights = suar_cfg.get("dt_weights", None)
         span_cfg = {
             "dt_min": dt_min,

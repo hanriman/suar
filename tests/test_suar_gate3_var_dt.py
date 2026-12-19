@@ -306,3 +306,52 @@ def test_gate3_train_and_eval_configs_compose(name: str):
     solver = build_suar_solver(ecfg, model)
     assert solver.max_chunk_elapsed_auto is True
     assert solver.enable_trouble_fallback is False
+
+
+def test_gate3_seqenc_variant_variable_dt_forward_backward():
+    cfg_dir = str(Path(__file__).resolve().parent.parent / "h_jepa" / "config" / "train")
+    with initialize_config_dir(version_base=None, config_dir=cfg_dir):
+        tcfg = compose(config_name="fourroom_suar_l2_seqenc")
+    assert bool(tcfg.suar.variable_dt) is True
+    assert str(tcfg.level2.action_encoder.type) == "sequence"
+    assert int(tcfg.level2.action_encoder.max_chunk) == 5
+
+    cfg = _make_tiny_gate3_cfg()
+    cfg.level2.action_encoder = OmegaConf.create(
+        {
+            "type": "sequence",
+            "output_dim": 4,
+            "input_dim": 16,
+            "d_model": 16,
+            "nhead": 4,
+            "dropout": 0.0,
+            "final_ln": False,
+            "max_chunk": 5,
+            "queue_size": 64,
+        }
+    )
+    model, _ = create_world_model(cfg)
+    model.get_level(1).encoder.encoder = _FlatImgMLP(out_dim=16)
+    model.train()
+
+    mod = SimpleNamespace(
+        model=model,
+        sigreg_level1=SIGReg(knots=17, num_proj=32),
+        sigreg_level2=SIGReg(knots=17, num_proj=32),
+        log_dict=lambda *a, **k: None,
+        trainer=None,
+    )
+    vm1 = torch.ones((6, 16), dtype=torch.bool)
+    vm1[4, 10:] = False
+    vm1[5, 4:] = False
+    batch = {
+        "pixels_level1": torch.randn(6, 16, 3, 4, 4),
+        "action_level1": torch.randn(6, 16, 10),
+        "valid_mask_level1": vm1,
+    }
+    out = hjepa_forward(mod, dict(batch), "fit", cfg, normalize_batch=lambda b: None)
+    assert torch.isfinite(out["loss"])
+    out["loss"].backward()
+    unused = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
+    assert unused == [], f"Unused trainable parameters: {unused}"
+    assert model.dt_action_queues.get_queue(2, min_samples=1) is not None

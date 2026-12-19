@@ -1,0 +1,31 @@
+# FourRoom Distractors Gate 3 (Choice A): Variable-dt Suar L=2 with proven SequenceEncoder.
+# Isolates variable-dt + duration_embed cleanly from CausalSegmentActionPooler.
+defaults:
+- fourroom_hjepa_varclip_s3_l2
+- _self_
+
+output_model_name: fourroom_suar_l2_seqenc
+
+planning_eval:
+  config_name: fourroom_suar_l2
+
+suar:
+  topdown_adaln: false
+  use_anchor_age_emb: false
+  variable_dt: true
+  dt_min: 2
+  dt_max: 4
+  homo_prob: 0.5
+  dt_weights: null
+  duration_num_freqs: 16
+  dt_queue_capacity: 1000
+
+level2:
+  action_encoder:
+    type: sequence
+    output_dim: 4
+    d_model: 128
+    nhead: 4
+    dropout: 0.0
+    final_ln: false
+    max_chunk: 5
