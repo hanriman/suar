@@ -13,11 +13,11 @@ suar_plan:
   dt_slider: 3.0
   fallback_dt: 2.0
   enable_trouble_fallback: false
-  alpha_arr: 0.75
+  alpha_arr: 1.1
   surprise_kappa: 3.0
   k_stall: 2
   delta_prog: 0.02
-  max_chunk_elapsed: 10
+  max_chunk_elapsed: 3
   gamma_mode: calibrated
   every_step_replan: false
   auto_calibrate: true

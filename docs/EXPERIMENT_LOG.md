@@ -4,6 +4,32 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 
 ---
 
+## 2026-12-19 — Gate 1 Passed on `fourroom_varclip_s3` (`46.0%`, `95.52` TFLOPs/ep) & Official `s=2` Check (`80.0%`)
+
+### Empirical Results (Kaggle GPU, `seed=42`, `n=50`, `chunk_size=5`)
+
+| Target / Setting | SR (%) | Mean Steps (succ) | L1 TFLOPs/ep | L2 TFLOPs/ep | Total TFLOPs/ep | Per-Env L2 Wakes/ep | Non-init Flare Shares |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`1b_varclip_s3_l2` (Sync `HierarchicalSolver`, ref)** | `40.0%` | — | `27.73` | `125.62` | `153.35` | `38.00` | — |
+| **`NadiJEPA v3` (Mamba + Router, ref)** | `44.0%` | — | — | — | `173.20` | — | — |
+| **`fourroom_varclip_s3` (`H=2`, `max=10`, `a=0.75`, `chunk=5`)** | `24.0%` (`12/50`) | `204.3` | `14.80` | `52.40` | `67.19` | `12.38` | `arr 1.9%`, `stall 66.4%`, `surp 40.2%`, `to 0.4%` |
+| **`fourroom_varclip_s3` (`H=2`, `max=3`, `a=1.1`)** | **`46.0%` (`23/50`)** | `186.3` | **`14.61`** | **`80.91`** | **`95.52`** | **`18.16`** | `arr 26.8%`, `stall 25.2%`, `surp 27.0%`, `refresh 45.7%` |
+| **`fourroom_official_s2` (`H=2`, `max=2`, `a=1.1`, non-RoPE)** | **`80.0%` (`40/50`)** | `179.5` | `9.19` | `43.72` | `52.91` | `39.44` | `arr 87.6%`, `stall 0.3%`, `surp 54.8%`, `refresh 1.5%` |
+
+**Calibration:**
+- `fourroom_varclip_s3` (`a=1.1`): `eps_arr=2.4817` (`1.1 * 2.2561`), `tau_surp=3.9694`, `gamma=1.2725`.
+- `fourroom_official_s2` (`a=1.1`): `eps_arr=4.0098` (`1.1 * 3.6453`), `tau_surp=1.5405` (`0.5843 + 3 * 0.3187`), `gamma=3.3220`.
+
+### Key Findings & Fixes
+1. **Gate 1 PASS on `fourroom_varclip_s3`:** Bounding L2 sleep to the jump duration (`max_chunk_elapsed=3`) and widening `alpha_arr` to `1.1` jumped SR from `26.0%` → **`46.0%`** (**McNemar exact `p = 0.0309`**, `14` gained vs `4` lost), tying `every_step_replan=True` (`42.0%`, `p = 0.7744`) at **`-53.0%` Total TFLOPs** (`95.52` vs `203.40`) and beating `1b_varclip_s3_l2` (`-37.7%` Total, `-47.3%` L1) and `NadiJEPA v3` Mamba (`-44.8%` Total). `stall` fell from `66.1–71.5%` → `25.2%` and `arrival` rose from `1.9–3.3%` → `26.8%`; `timeout` (`45.7%`) now functions as the scheduled 3-tick chunk refresh.
+2. **`fourroom_official_s2` SR parity (`80.0%`), threshold sensitivity exposed:** Matched official `H-JEPA L2` (`81.3%` paper mean, here with `num_samples=100` vs `800`), **but** L2 woke on **`39.44 / ~40` ticks** because `eps_arr=4.01` (`alpha_arr=1.1`) was too wide for `s=2` (`arrival 87.6%`) and `tau_surp=1.54` was tight (`surprise 54.8%`). Total `52.91` TFLOPs reflects non-RoPE `HS=1` rather than L2 sleep savings.
+3. **Notebook & config updates:** Updated `fourroom_suar_gate1_s3.yaml` defaults (`max_chunk_elapsed: 3`, `alpha_arr: 1.1`), exposed `MAX_CHUNK_ELAPSED` / `ALPHA_ARR` in `notebooks/gate1_eval.ipynb`, and fixed Cell 5 to report true per-env `L2 Wakeups / ep` (`sum(wake_counts.values()) / n_ep`) instead of batched `len(l2_recs) / n_ep`.
+
+### Next
+- Proceed to **Gate 2** (implement Direct Top-Down AdaLN: `topdown_proj` + causal anchor in `HJEPA` / `hjepa_utils.py`) or run one optional `pusht_official_s2` Gate 1 check first.
+
+---
+
 ## 2026-12-18 — Gate 1 FourRoom `1b_varclip_s3_l2` Empirical Ablations (Kaggle GPU, `seed=42`, `n=50`)
 
 ### Empirical Results (`fourroom_varclip_s3`, `gamma_mode="calibrated"`, 50 fixed tasks)
