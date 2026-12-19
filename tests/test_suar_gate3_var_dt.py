@@ -296,7 +296,7 @@ def test_gate3_train_and_eval_configs_compose(name: str):
     assert bool(tcfg.level2.action_encoder.final_ln) is False
 
     ecfg = load_eval_config(config_name=name)
-    assert bool(ecfg.suar_plan.enable_trouble_fallback) is True
+    assert bool(ecfg.suar_plan.enable_trouble_fallback) is False
     assert str(ecfg.suar_plan.max_chunk_elapsed) == "auto"
     assert float(ecfg.suar_plan.alpha_arr) == 1.1
     if not torch.cuda.is_available():
@@ -305,4 +305,4 @@ def test_gate3_train_and_eval_configs_compose(name: str):
     model, _ = create_world_model(_make_tiny_gate3_cfg())
     solver = build_suar_solver(ecfg, model)
     assert solver.max_chunk_elapsed_auto is True
-    assert solver.enable_trouble_fallback is True
+    assert solver.enable_trouble_fallback is False

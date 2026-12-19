@@ -4,6 +4,21 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 
 ---
 
+## 2026-12-19 — Gate 3 First Run (`suar_l2` FourRoom, `250k`, `4 ep`): Clean Training, `dt=2.0` Fallback Lock-In Bug Found
+
+### Empirical Results (Kaggle `T4 x2`, `16-mixed`, `bs=64×2=128`, `seed=42`, `n=50`, `commit=c57469f`)
+
+| Model | `val_p1` (Ep 3) | `val_p2` (Ep 3) | `dt=2` MSE | `dt=3` MSE | `dt=4` MSE | `loss_l2` | `SR%` | Total TFLOPs/ep | Wakes/ep |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`1b_varclip_s3` (fixed `s=3`)** | `0.0486` | `0.0795` | — | `0.0795` | — | `1.1150` | **`38.0%` (`19/50`)** | `102.27` | `15.58` |
+| **`suar_l2` (`fallback=true`, bug)** | `0.0691` | `0.1086` | **`0.0901`** | **`0.1121`** | **`0.1343`** | **`1.0335`** | `10.0%` (`5/50`) | `127.70` | `20.46` |
+
+- **Training health:** Clean monotonic drop at every epoch (`val_p1`: `0.2218 → 0.1588 → 0.0819 → 0.0691`; `val_p2`: `0.2067 → 0.1951 → 0.1232 → 0.1086`) with ordered per-$\Delta t$ MSE and lower total `loss_l2` than `1b_varclip_s3`.
+- **Root cause of `10.0%` SR (`p = 0.0013` vs `1b`):** **`88.6%` (`906/1,023`)** of per-env L2 wakeups locked onto `dt_plan = 2.0` (`stall+timeout` co-fired at tick 2 with `max_chunk_elapsed="auto"` + `k_stall=2`). At `dt=2.0`, `H_cap=12` only spans `12 × 2 = 24` ticks (`120` env steps), leaving L2 blind to cross-room goals (~`180` steps).
+- **Fix:** Set `enable_trouble_fallback: false` by default in `fourroom_suar_l2.yaml` and `pusht_suar_l2.yaml` so `suar_l2` is evaluated cleanly at fixed `dt_slider` first. Re-eval of the live `suar_l2` checkpoint at `dt=3.0` (`enable_trouble_fallback=false`) is running now.
+
+---
+
 ## 2026-12-19 — Gate 2 FAILED & CUT: Direct Top-Down AdaLN (`0.0%` vs `38.0%`, `p < 1e-5`)
 
 ### Empirical Results (Kaggle `T4 x2`, `16-mixed`, `bs=64×2=128`, `250k`, `4 ep`, `seed=42`, `n=50`, `commit=52cdd5c`)

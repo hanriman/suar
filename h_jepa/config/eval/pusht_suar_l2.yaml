@@ -7,6 +7,6 @@ suar_plan:
   h_fixed: 2
   dt_slider: 3.0
   fallback_dt: 2.0
-  enable_trouble_fallback: true
+  enable_trouble_fallback: false
   alpha_arr: 1.1
   max_chunk_elapsed: auto
