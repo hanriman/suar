@@ -4,6 +4,28 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 
 ---
 
+## 2026-12-19 — Gate 2 FAILED & CUT: Direct Top-Down AdaLN (`0.0%` vs `38.0%`, `p < 1e-5`)
+
+### Empirical Results (Kaggle `T4 x2`, `16-mixed`, `bs=64×2=128`, `250k`, `4 ep`, `seed=42`, `n=50`, `commit=52cdd5c`)
+
+Both arms used **bit-identical** configs except `suar.topdown_adaln` (`false` vs `true`):
+
+| Arm | `val_p1` (Ep 3) | `val_p2` (Ep 3) | `loss_l1` | `loss_l2` | `erank_l1` | `median_disp` | `surp_mean` | `SR%` (`SuarSolver`) | Total TFLOPs/ep | Wakes/ep |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`1b_varclip_s3` (Control, bottom-up)** | **`0.0486`** | **`0.0795`** | **`0.799`** | **`1.115`** | `27.1` | `1.842` | `1.902` | **`38.0%` (`19/50`)** | **`102.27`** | `15.58` |
+| **`gate2_adaln_s3` (+ Top-Down AdaLN)** | `0.1631` (**3.4× worse**) | `0.2394` (**3.0× worse**) | `0.871` | `1.203` | `31.4` | `3.351` | `4.137` | **`0.0%` (`0/50`)** | `116.68` | `20.46` |
+
+- **Epoch-by-epoch `val_p1`:** `1b`: `0.2149 → 0.1051 → 0.0546 → 0.0486` | `gate2`: `0.2272 → 0.1997 → 0.1744 → 0.1631` (stuck).
+- **Epoch-by-epoch `val_p2`:** `1b`: `0.2344 → 0.1556 → 0.0850 → 0.0795` | `gate2`: `0.2295 → 0.2461 → 0.2453 → 0.2394` (stuck).
+- **Paired McNemar exact test:** `19` vs `0` (`p < 1e-5`). Zero NaNs/errors/config drift.
+- **Timing:** `1b`: train `112.8m`, eval `135.9m` | `gate2`: train `129.4m`, eval `150.5m`.
+
+### Decision
+- **❌ CUT Direct Top-Down AdaLN (`topdown_adaln=false`):** Injecting a changing, 0–2-tick-stale stop-gradiented state vector into Level 1's action-conditioning AdaLN slot disrupted action-conditioned dynamics at Level 1 (`3.4×` worse `val_p1`, `2.2×` worse `surp_mean`), cascading up to Level 2 (`3.0×` worse `val_p2`) and collapsing planning SR to `0.0%`.
+- **Skip `use_anchor_age_emb`:** Move straight to **Gate 3 (pure bottom-up Variable-$\Delta t$ Suar $L=2$)**.
+
+---
+
 ## 2026-12-19 — Gate 2 Direct Top-Down AdaLN Implementation & Training Notebook
 
 ### Design Choice & Implementation

@@ -283,12 +283,22 @@ class SuarLevelCostModel(nn.Module):
         self.model = hjepa.get_level(self.level)
         self.predictor_calls: int = 0
         self.estimated_flops: float = 0.0
+        self._active_dt: float | None = None
+
+    def set_active_dt(self, dt_val: float | None) -> None:
+        self._active_dt = None if dt_val is None else float(dt_val)
 
     def reset_compute_counters(self) -> None:
         self.predictor_calls = 0
         self.estimated_flops = 0.0
 
     def get_latent_action_queue(self) -> torch.Tensor | None:
+        if self.level == 2 and self._active_dt is not None:
+            dt_queues = getattr(self.hjepa, "dt_action_queues", None)
+            if dt_queues is not None:
+                q = dt_queues.get_queue(self._active_dt)
+                if q is not None:
+                    return q
         return self.model.get_latent_action_queue()
 
     def _move_info_to_device(self, info_dict: dict, device: torch.device) -> dict:
@@ -441,7 +451,7 @@ class SuarSolver:
         surprise_kappa: float = 3.0,
         k_stall: int = 2,
         delta_prog: float = 0.02,
-        max_chunk_elapsed: int = 10,
+        max_chunk_elapsed: int | str = 10,
         gamma_mode: str = "calibrated",
         every_step_replan: bool = False,
         default_eps_arr: float = 1.0,
@@ -463,7 +473,12 @@ class SuarSolver:
         self.surprise_kappa = float(surprise_kappa)
         self.k_stall = max(1, int(k_stall))
         self.delta_prog = float(delta_prog)
-        self.max_chunk_elapsed = max(1, int(max_chunk_elapsed))
+        self.max_chunk_elapsed_auto = isinstance(max_chunk_elapsed, str) and max_chunk_elapsed.lower() == "auto"
+        self.max_chunk_elapsed = (
+            max(1, math.ceil(float(dt_slider)))
+            if self.max_chunk_elapsed_auto
+            else max(1, int(max_chunk_elapsed))
+        )
         self.gamma_mode = str(gamma_mode)
         self.every_step_replan = bool(every_step_replan)
 
@@ -607,7 +622,12 @@ class SuarSolver:
                     triggers.append("surprise")
                 if st.stall_count >= self.k_stall:
                     triggers.append("stall")
-                if st.elapsed >= self.max_chunk_elapsed:
+                max_elapsed_eff = (
+                    max(1, math.ceil(float(st.dt_plan)))
+                    if self.max_chunk_elapsed_auto
+                    else self.max_chunk_elapsed
+                )
+                if st.elapsed >= max_elapsed_eff:
                     triggers.append("timeout")
 
             if triggers:
@@ -661,6 +681,8 @@ class SuarSolver:
                 }
                 if hasattr(solver2.model, "reset_compute_counters"):
                     solver2.model.reset_compute_counters()
+                if hasattr(solver2.model, "set_active_dt"):
+                    solver2.model.set_active_dt(float(dt_plan))
                 solver2._n_envs = len(grp_indices)
                 res2 = solver2.solve(
                     info_dict=l2_info,
@@ -696,6 +718,8 @@ class SuarSolver:
                     st.last_subgoal_dist = st.d_best
                     st.wake_l2 = False
         finally:
+            if hasattr(solver2.model, "set_active_dt"):
+                solver2.model.set_active_dt(None)
             solver2._n_envs = prev_n_envs
 
     def _run_l1_driver(
@@ -860,6 +884,12 @@ def build_suar_solver(cfg: Any, model: Any) -> SuarSolver:
         )
 
     plan_cfg = cfg.get("suar_plan", None) or {}
+    raw_max_el = plan_cfg.get("max_chunk_elapsed", 10)
+    max_chunk_elapsed = (
+        raw_max_el
+        if isinstance(raw_max_el, str) and raw_max_el.lower() == "auto"
+        else int(raw_max_el)
+    )
     return SuarSolver(
         level_solvers=level_solvers,
         hjepa=model,
@@ -872,7 +902,7 @@ def build_suar_solver(cfg: Any, model: Any) -> SuarSolver:
         surprise_kappa=float(plan_cfg.get("surprise_kappa", 3.0)),
         k_stall=int(plan_cfg.get("k_stall", 2)),
         delta_prog=float(plan_cfg.get("delta_prog", 0.02)),
-        max_chunk_elapsed=int(plan_cfg.get("max_chunk_elapsed", 10)),
+        max_chunk_elapsed=max_chunk_elapsed,
         gamma_mode=str(plan_cfg.get("gamma_mode", "calibrated")),
         every_step_replan=bool(plan_cfg.get("every_step_replan", False)),
     )

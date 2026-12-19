@@ -18,6 +18,9 @@ class HJEPA(nn.Module):
 		jepas: Sequence[nn.Module],
 		topdown_proj: nn.Module | None = None,
 		topdown_age_emb: nn.Module | None = None,
+		duration_embed: nn.Module | None = None,
+		dt_action_queues: nn.Module | None = None,
+		span_cfg: dict | None = None,
 	):
 		super().__init__()
 
@@ -37,6 +40,9 @@ class HJEPA(nn.Module):
 		self.jepas = nn.ModuleList(jepas)
 		self.topdown_proj = topdown_proj
 		self.topdown_age_emb = topdown_age_emb
+		self.duration_embed = duration_embed
+		self.dt_action_queues = dt_action_queues
+		self.span_cfg = dict(span_cfg) if span_cfg is not None else None
 
 	def encode_pointwise_all_levels(
 		self,
@@ -315,6 +321,62 @@ class HJEPA(nn.Module):
 
 		for level in range(2, self.num_levels + 1):
 			jepa = self.jepas[level - 1]
+			duration_embed = getattr(self, "duration_embed", None)
+			if level == 2 and has_valid_mask and duration_embed is not None:
+				from models.suar import sample_variable_dt_spans
+
+				span_cfg = getattr(self, "span_cfg", None) or {}
+				vm1 = level_info["valid_mask_1"]
+				b_mask, t_idx, chunk_mask, dt = sample_variable_dt_spans(
+					vm1,
+					dt_min=int(span_cfg.get("dt_min", 2)),
+					dt_max=int(span_cfg.get("dt_max", 4)),
+					homo_prob=float(span_cfg.get("homo_prob", 0.5)),
+					dt_weights=span_cfg.get("dt_weights", None),
+				)
+				idx_exp = t_idx.unsqueeze(-1)
+				if self._level_uses_proprio(level):
+					pix1 = level_info["pixel_embed_1"]
+					pro1 = level_info["proprio_embed_1"]
+					l_in = {
+						"pixel_in": pix1.gather(1, idx_exp.expand(-1, -1, pix1.size(-1))),
+						jepa.encoder.proprio_key: pro1.gather(1, idx_exp.expand(-1, -1, pro1.size(-1))),
+						"valid_mask": chunk_mask,
+					}
+					l_out = jepa.encode(l_in, key="pixel_in", chunk_temporal_inputs=False)
+				else:
+					z1 = level_info["embed_1"]
+					l_in = {
+						"state_in": z1.gather(1, idx_exp.expand(-1, -1, z1.size(-1))),
+						"valid_mask": chunk_mask,
+					}
+					l_out = jepa.encode(l_in, key="state_in", chunk_temporal_inputs=False)
+
+				for output_name in ("embed", "pixel_embed", "proprio_embed"):
+					if f"{output_name}_0" in l_out:
+						level_info[f"{output_name}_{level}"] = l_out[f"{output_name}_0"]
+
+				# Pool variable-length L1 action segments in one fused causal SDPA pass
+				a_chk, _ = jepa.action_encoder(
+					level_info["action_1"], b_mask, t_idx, chunk_mask
+				)
+				trans_mask_2 = chunk_mask[:, :-1] & chunk_mask[:, 1:]
+				dt_queues = getattr(self, "dt_action_queues", None)
+				if self.training and dt_queues is not None and a_chk.size(1) > 0:
+					dt_queues.update(a_chk, dt, valid_mask=trans_mask_2)
+				if self.training and getattr(jepa, "action_queue_size", 0) > 0 and bool(trans_mask_2.any().item()):
+					jepa._update_latent_action_queue(a_chk[trans_mask_2])
+
+				act_emb_2 = jepa.action_embed(a_chk) if a_chk.size(1) > 0 else l_out["embed_0"].new_zeros(
+					(l_out["embed_0"].size(0), 0, l_out["embed_0"].size(-1))
+				)
+				# Pad trailing dummy action step to match embed_2 length (hjepa_forward slices [:, :-1])
+				pad_step = act_emb_2.new_zeros((act_emb_2.size(0), 1, act_emb_2.size(-1)))
+				level_info[f"action_{level}"] = torch.cat([act_emb_2, pad_step], dim=1)
+				level_info[f"valid_mask_{level}"] = chunk_mask
+				level_info[f"dt_level{level}"] = dt
+				continue
+
 			level_info["action"] = level_info[f"action_{level - 1}"]
 			if has_valid_mask:
 				level_info["valid_mask"] = level_info[f"valid_mask_{level - 1}"]

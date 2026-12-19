@@ -1,0 +1,30 @@
+# FourRoom Distractors Gate 3: Pure bottom-up Variable-dt Suar L=2 (dt in {2,3,4}, 50/50 homo/hetero).
+defaults:
+- fourroom_hjepa_varclip_s3_l2
+- _self_
+
+output_model_name: fourroom_suar_l2
+
+planning_eval:
+  config_name: fourroom_suar_l2
+
+suar:
+  topdown_adaln: false
+  use_anchor_age_emb: false
+  variable_dt: true
+  dt_min: 2
+  dt_max: 4
+  homo_prob: 0.5
+  dt_weights: null
+  duration_num_freqs: 16
+  dt_queue_capacity: 1000
+
+level2:
+  action_encoder:
+    type: causal_segment
+    output_dim: 4
+    d_model: 128
+    nhead: 4
+    ffn_dim: 256
+    dropout: 0.0
+    final_ln: false

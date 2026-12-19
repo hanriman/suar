@@ -264,6 +264,11 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
                         topdown_age_emb=topdown_age_emb,
                         valid_mask_2=output.get("valid_mask_2"),
                     )
+                duration_embed = getattr(self.model, "duration_embed", None)
+                dt_tensor = output.get(f"dt_level{level}", None)
+                if level == 2 and duration_embed is not None and dt_tensor is not None:
+                    log_dt = dt_tensor.to(device=act_in.device, dtype=torch.float32).clamp_min(1.0).log()
+                    act_in = act_in + duration_embed(log_dt).to(dtype=act_in.dtype)
                 teacher_pred = jepa.predict(
                     emb[:, :-1], act_in, attn_mask=attn_mask, valid_mask=trans_mask
                 )
@@ -283,6 +288,17 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
                         l1_elem = l1_elem.mean(dim=tuple(range(2, l1_elem.ndim)))
                     w_t = trans_mask.to(dtype=l1_elem.dtype)
                     output[f"l1_loss{level_suffix}"] = (l1_elem * w_t).sum() / w_t.sum().clamp_min(1.0)
+                    dt_diag = output.get(f"dt_level{level}", None)
+                    if level == 2 and dt_diag is not None:
+                        span_cfg = getattr(self.model, "span_cfg", None) or {}
+                        dt_lo = int(span_cfg.get("dt_min", 2))
+                        dt_hi = int(span_cfg.get("dt_max", 4))
+                        for dt_val in range(dt_lo, dt_hi + 1):
+                            dt_mask = trans_mask & (dt_diag.to(device=trans_mask.device) == dt_val)
+                            if bool(dt_mask.any().item()):
+                                output[f"mse_loss{level_suffix}_dt{dt_val}"] = masked_mse_loss(
+                                    pred_emb, tgt_emb, dt_mask
+                                )
                 else:
                     output[f"mse_loss{level_suffix}"] = emb.new_tensor(0.0)
                     output[f"l1_loss{level_suffix}"] = emb.new_tensor(0.0)
@@ -319,6 +335,10 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
                             td_age = getattr(self.model, "topdown_age_emb", None)
                             if td_age is not None:
                                 pred_loss = pred_loss + _zero_touch_module(td_age, component_emb)
+                        if level == 2:
+                            dur_emb = getattr(self.model, "duration_embed", None)
+                            if dur_emb is not None:
+                                pred_loss = pred_loss + _zero_touch_module(dur_emb, component_emb)
                     output[_component_loss_key("teacher_forcing", component, level_suffix)] = pred_loss
                     output[_component_loss_key("pred", component, level_suffix)] = pred_loss
                     component_loss = _loss_term_weight(component_cfg, "pred") * pred_loss
@@ -699,6 +719,9 @@ def create_world_model(cfg):
 
     topdown_proj = None
     topdown_age_emb = None
+    duration_embed = None
+    dt_action_queues = None
+    span_cfg = None
     suar_cfg = cfg.get("suar", None) or {}
     if bool(suar_cfg.get("topdown_adaln", False)):
         if int(cfg.num_levels) < 2:
@@ -716,10 +739,43 @@ def create_world_model(cfg):
             topdown_age_emb = torch.nn.Embedding(max_age + 1, embed_dims[1])
             torch.nn.init.zeros_(topdown_age_emb.weight)
 
+    if bool(suar_cfg.get("variable_dt", False)):
+        from models.suar import DtBucketedActionQueue, LogDurationEmbedding
+
+        if int(cfg.num_levels) != 2:
+            raise ValueError("suar.variable_dt=True currently requires cfg.num_levels == 2.")
+        if str(cfg.level2.get("action_encoder", {}).get("type", "sequence")) != "causal_segment":
+            raise ValueError(
+                "suar.variable_dt=True requires level2.action_encoder.type == 'causal_segment'."
+            )
+        dt_min = int(suar_cfg.get("dt_min", 2))
+        dt_max = int(suar_cfg.get("dt_max", 4))
+        raw_weights = suar_cfg.get("dt_weights", None)
+        span_cfg = {
+            "dt_min": dt_min,
+            "dt_max": dt_max,
+            "homo_prob": float(suar_cfg.get("homo_prob", 0.5)),
+            "dt_weights": None if raw_weights is None else [float(w) for w in raw_weights],
+        }
+        duration_embed = LogDurationEmbedding(
+            emb_dim=embed_dims[2],
+            num_freqs=int(suar_cfg.get("duration_num_freqs", 16)),
+            hidden_dim=suar_cfg.get("duration_hidden_dim", None),
+        )
+        dt_action_queues = DtBucketedActionQueue(
+            dt_min=dt_min,
+            dt_max=dt_max,
+            action_dim=int(cfg.level2.action_encoder.get("output_dim", 4)),
+            capacity=int(suar_cfg.get("dt_queue_capacity", 1000)),
+        )
+
     world_model = HJEPA(
         jepas=jepas,
         topdown_proj=topdown_proj,
         topdown_age_emb=topdown_age_emb,
+        duration_embed=duration_embed,
+        dt_action_queues=dt_action_queues,
+        span_cfg=span_cfg,
     )
     world_model.embed_dims = embed_dims
     world_model.pixel_embed_dims = pixel_embed_dims

@@ -1,0 +1,12 @@
+# Push-T Gate 3 eval: Variable-dt SuarSolver with dt-matched refresh & trouble fallback.
+defaults:
+- pusht_suar_gate1_s3
+- _self_
+
+suar_plan:
+  h_fixed: 2
+  dt_slider: 3.0
+  fallback_dt: 2.0
+  enable_trouble_fallback: true
+  alpha_arr: 1.1
+  max_chunk_elapsed: auto
