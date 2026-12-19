@@ -16,6 +16,8 @@ class HJEPA(nn.Module):
 	def __init__(
 		self,
 		jepas: Sequence[nn.Module],
+		topdown_proj: nn.Module | None = None,
+		topdown_age_emb: nn.Module | None = None,
 	):
 		super().__init__()
 
@@ -33,6 +35,8 @@ class HJEPA(nn.Module):
 
 		# ModuleList ensures every JEPA is registered as a submodule.
 		self.jepas = nn.ModuleList(jepas)
+		self.topdown_proj = topdown_proj
+		self.topdown_age_emb = topdown_age_emb
 
 	def encode_pointwise_all_levels(
 		self,

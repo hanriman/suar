@@ -4,6 +4,24 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 
 ---
 
+## 2026-12-19 — Gate 2 Direct Top-Down AdaLN Implementation & Training Notebook
+
+### Design Choice & Implementation
+1. **Top-Down AdaLN Bridge (`h_jepa/models/hjepa.py`, `h_jepa/hjepa_utils.py`):**
+   - Added optional `topdown_proj` (`Linear(D_2, D_1)`, zero-initialized) and optional `topdown_age_emb` (`Embedding(max_age+1, D_1)`, zero-initialized) to `HJEPA`, gated by `cfg.suar.topdown_adaln` (default `false` so all existing `1a`/`1b` checkpoints remain bit-compatible).
+   - Added `compute_causal_topdown_cond` in `hjepa_utils.py`: for fixed stride `s`, maps each L1 transition `t` to its strictly causal L2 anchor `k(t) = min(floor(t / s), max_valid_k)`, applies stop-gradient (`sg[Z^(2)]`) + `F.rms_norm` (matching `SuarSolver` parity), and adds `topdown_proj(c_t)` into Level 1's existing AdaLN action input `act_in`. Zero auxiliary losses.
+2. **Eval Parity (`h_jepa/suar_solver.py`):**
+   - Tightened `has_topdown` check to `getattr(self.hjepa, "topdown_proj", None) is not None` and wired optional `anchor_elapsed` passthrough when `topdown_age_emb` is enabled.
+3. **Training Config & Notebook:**
+   - Added [fourroom_suar_gate2_adaln_s3.yaml](../h_jepa/config/train/fourroom_suar_gate2_adaln_s3.yaml) (inherits `fourroom_hjepa_varclip_s3_l2`, evaluates with `fourroom_suar_gate1_s3`).
+   - Added self-contained Colab `L4` / Kaggle `T4 x2` notebook [notebooks/gate2_train.ipynb](../notebooks/gate2_train.ipynb) with `CONFIG_NAME`, `TOPDOWN_ADALN`, `USE_ANCHOR_AGE_EMB`, `TOTAL_TRANSITIONS`, and auto-resume support.
+   - Added unit tests in [tests/test_suar_gate2_topdown.py](../tests/test_suar_gate2_topdown.py) (strict causality, stop-grad isolation, padding safety, zero-init step-0 parity, zero unused DDP params, `create_world_model` wiring, and `SuarSolver` hook invocation).
+
+### Next
+- Run [notebooks/gate2_train.ipynb](../notebooks/gate2_train.ipynb) on Colab `L4` (`bf16-mixed`, `BATCH_SIZE=128`) and compare `val_p1` (`< 0.0318`, target `<= 0.025`), open-loop NMSE (`< 0.141`), and planning SR against `1b_varclip_s3_l2` (`40.0%` sync / `46.0%` async).
+
+---
+
 ## 2026-12-19 — Gate 1 Passed on `fourroom_varclip_s3` (`46.0%`, `95.52` TFLOPs/ep) & Official `s=2` Check (`80.0%`)
 
 ### Empirical Results (Kaggle GPU, `seed=42`, `n=50`, `chunk_size=5`)

@@ -319,8 +319,18 @@ class SuarLevelCostModel(nn.Module):
         if self.level == 1 and "c_anchor" in info_dict:
             topdown_proj = getattr(self.hjepa, "topdown_proj", None)
             if topdown_proj is not None and info_dict["c_anchor"] is not None:
-                c_in = rearrange(info_dict["c_anchor"], "b s ... d -> (b s) 1 d")
-                act_emb = act_emb + topdown_proj(c_in)
+                c_in = info_dict["c_anchor"].reshape(B * S, -1, info_dict["c_anchor"].size(-1))[:, :1, :]
+                td_cond = topdown_proj(c_in)
+                topdown_age_emb = getattr(self.hjepa, "topdown_age_emb", None)
+                if topdown_age_emb is not None and info_dict.get("anchor_elapsed") is not None:
+                    base_age = info_dict["anchor_elapsed"].to(device=act_emb.device, dtype=torch.long)
+                    base_age = base_age.reshape(B * S, -1)[:, :1]
+                    step_offsets = torch.arange(H_cand, device=act_emb.device, dtype=torch.long).unsqueeze(0)
+                    ages = (base_age + step_offsets).clamp(
+                        min=0, max=int(topdown_age_emb.num_embeddings) - 1
+                    )
+                    td_cond = td_cond + topdown_age_emb(ages)
+                act_emb = act_emb + td_cond
 
         if self.level == 2 and "dt_plan" in info_dict:
             duration_embed = getattr(self.hjepa, "duration_embed", None)
@@ -721,7 +731,10 @@ class SuarSolver:
         solver1 = self.level_solvers[1]
         prev_n_envs = solver1._n_envs
         full_actions: torch.Tensor | None = None
-        has_topdown = hasattr(self.hjepa, "topdown_proj")
+        has_topdown = getattr(self.hjepa, "topdown_proj", None) is not None
+        has_topdown_age = has_topdown and (
+            getattr(self.hjepa, "topdown_age_emb", None) is not None
+        )
 
         try:
             for use_upper, grp_indices in groups.items():
@@ -739,6 +752,12 @@ class SuarSolver:
                     anchors = [self._env_states[idx].c_anchor for idx in grp_indices]
                     if all(a is not None for a in anchors):
                         l1_info["c_anchor"] = torch.stack(anchors, dim=0).unsqueeze(1)
+                        if has_topdown_age:
+                            l1_info["anchor_elapsed"] = torch.tensor(
+                                [[self._env_states[idx].elapsed] for idx in grp_indices],
+                                device=device,
+                                dtype=torch.long,
+                            )
 
                 if hasattr(solver1.model, "reset_compute_counters"):
                     solver1.model.reset_compute_counters()

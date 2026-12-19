@@ -22,6 +22,53 @@ def masked_mse_loss(
     return (sq_err * w).sum() / denom
 
 
+def compute_causal_topdown_cond(
+    z2: torch.Tensor,
+    *,
+    num_l1_transitions: int,
+    stride: int,
+    topdown_proj: torch.nn.Module,
+    topdown_age_emb: torch.nn.Module | None = None,
+    valid_mask_2: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Build strictly causal Level-2 -> Level-1 AdaLN conditioning `topdown_proj(RMSNorm(sg[Z^(2)_{k(t)}]))`.
+
+    For fixed stride `s` and `window_size = 1`, `Z^(2)_k` lives at L1 tick `t_k = k * s`, so
+    the causal anchor for L1 transition step `t` is `k(t) = min(floor(t / s), max_valid_k)`.
+    """
+    if num_l1_transitions <= 0 or z2.size(1) <= 0:
+        return z2.new_zeros((z2.size(0), 0, topdown_proj.out_features))
+
+    s = max(1, int(stride))
+    t_pos = torch.arange(num_l1_transitions, device=z2.device, dtype=torch.long)
+    anchor_k = (t_pos // s).clamp_max(z2.size(1) - 1)  # (T-1,)
+
+    if valid_mask_2 is not None:
+        max_k = (
+            valid_mask_2.to(device=z2.device, dtype=torch.bool)
+            .long()
+            .sum(dim=1, keepdim=True)
+            .sub(1)
+            .clamp(min=0, max=z2.size(1) - 1)
+        )
+        anchor_k_bt = torch.minimum(anchor_k.unsqueeze(0).expand(z2.size(0), -1), max_k)
+        gather_idx = anchor_k_bt.unsqueeze(-1).expand(-1, -1, z2.size(-1))
+        z2_anchor = z2.gather(1, gather_idx)
+    else:
+        anchor_k_bt = anchor_k.unsqueeze(0).expand(z2.size(0), -1)
+        z2_anchor = z2.index_select(1, anchor_k)
+
+    # Stop-gradient isolates Level 2 from Level-1 prediction loss; RMSNorm matches SuarSolver.
+    c_t = F.rms_norm(z2_anchor.detach(), (z2_anchor.size(-1),))
+    cond = topdown_proj(c_t)
+    if topdown_age_emb is not None:
+        age = (t_pos.unsqueeze(0) - anchor_k_bt * s).clamp(
+            min=0, max=int(topdown_age_emb.num_embeddings) - 1
+        )
+        cond = cond + topdown_age_emb(age)
+    return cond
+
+
 def _zero_touch_module(module: torch.nn.Module, ref: torch.Tensor) -> torch.Tensor:
     """Attach zero-weighted touch to all trainable params so DDP(find_unused_parameters=False) stays safe."""
     acc = ref.sum() * 0.0
@@ -201,8 +248,24 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
             if emb.size(1) >= 2:
                 trans_mask = vm[:, :-1] & vm[:, 1:]
                 attn_mask = build_causal_padding_mask(vm[:, :-1])
+                act_in = act_emb[:, :-1]
+                topdown_proj = getattr(self.model, "topdown_proj", None)
+                if level == 1 and topdown_proj is not None:
+                    z2 = output.get("embed_2")
+                    if z2 is None:
+                        raise KeyError("Direct Top-Down AdaLN requires 'embed_2' in encode_hierarchical output.")
+                    l2_stride = int(getattr(self.model.get_level(2), "temporal_stride", 1))
+                    topdown_age_emb = getattr(self.model, "topdown_age_emb", None)
+                    act_in = act_in + compute_causal_topdown_cond(
+                        z2,
+                        num_l1_transitions=emb.size(1) - 1,
+                        stride=l2_stride,
+                        topdown_proj=topdown_proj,
+                        topdown_age_emb=topdown_age_emb,
+                        valid_mask_2=output.get("valid_mask_2"),
+                    )
                 teacher_pred = jepa.predict(
-                    emb[:, :-1], act_emb[:, :-1], attn_mask=attn_mask, valid_mask=trans_mask
+                    emb[:, :-1], act_in, attn_mask=attn_mask, valid_mask=trans_mask
                 )
                 pred_emb = teacher_pred
                 tgt_emb = emb[:, 1:]
@@ -249,6 +312,13 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
                         )
                     else:
                         pred_loss = _zero_touch_module(jepa, component_emb)
+                        if level == 1:
+                            td_proj = getattr(self.model, "topdown_proj", None)
+                            if td_proj is not None:
+                                pred_loss = pred_loss + _zero_touch_module(td_proj, component_emb)
+                            td_age = getattr(self.model, "topdown_age_emb", None)
+                            if td_age is not None:
+                                pred_loss = pred_loss + _zero_touch_module(td_age, component_emb)
                     output[_component_loss_key("teacher_forcing", component, level_suffix)] = pred_loss
                     output[_component_loss_key("pred", component, level_suffix)] = pred_loss
                     component_loss = _loss_term_weight(component_cfg, "pred") * pred_loss
@@ -627,7 +697,30 @@ def create_world_model(cfg):
 
         jepas.append(jepa)
 
-    world_model = HJEPA(jepas=jepas)
+    topdown_proj = None
+    topdown_age_emb = None
+    suar_cfg = cfg.get("suar", None) or {}
+    if bool(suar_cfg.get("topdown_adaln", False)):
+        if int(cfg.num_levels) < 2:
+            raise ValueError("suar.topdown_adaln=True requires cfg.num_levels >= 2.")
+        topdown_proj = torch.nn.Linear(embed_dims[2], embed_dims[1])
+        torch.nn.init.zeros_(topdown_proj.weight)
+        torch.nn.init.zeros_(topdown_proj.bias)
+        if bool(suar_cfg.get("use_anchor_age_emb", False)):
+            max_age = int(
+                suar_cfg.get(
+                    "max_anchor_age",
+                    max(1, int(cfg.level2.get("stride", 1)) + 8),
+                )
+            )
+            topdown_age_emb = torch.nn.Embedding(max_age + 1, embed_dims[1])
+            torch.nn.init.zeros_(topdown_age_emb.weight)
+
+    world_model = HJEPA(
+        jepas=jepas,
+        topdown_proj=topdown_proj,
+        topdown_age_emb=topdown_age_emb,
+    )
     world_model.embed_dims = embed_dims
     world_model.pixel_embed_dims = pixel_embed_dims
     world_model.proprio_embed_dims = proprio_embed_dims

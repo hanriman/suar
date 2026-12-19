@@ -1,0 +1,13 @@
+# FourRoom Distractors Gate 2: 1b_varclip_s3_l2 + Direct Top-Down AdaLN (zero-init, zero extra loss).
+defaults:
+- fourroom_hjepa_varclip_s3_l2
+- _self_
+
+output_model_name: fourroom_suar_gate2_adaln_s3
+
+planning_eval:
+  config_name: fourroom_suar_gate1_s3
+
+suar:
+  topdown_adaln: true
+  use_anchor_age_emb: false
