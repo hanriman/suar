@@ -124,6 +124,7 @@ class SIGReg(torch.nn.Module):
                     active = n_global_t >= float(min_rows)
                     tail = (n_global_t > 0.0) & (~active)
                     bin_losses = []
+                    bin_weights = []
 
                     if bool(active.any().item()):
                         n_act = n_global_t[active]  # (T_act,)
@@ -137,6 +138,7 @@ class SIGReg(torch.nn.Module):
                         err_act = (cos_act - phi).square() + sin_act.square()
                         stat_act = (err_act @ weights) * n_act.view(-1, 1)  # (T_act, M)
                         bin_losses.append(stat_act.mean(dim=-1))  # (T_act,)
+                        bin_weights.append(n_act)  # (T_act,)
 
                     if bool(tail.any().item()):
                         n_tail_global = float(n_global_t[tail].sum().item())
@@ -153,10 +155,13 @@ class SIGReg(torch.nn.Module):
                             tail_mult = min(n_tail_global, b_global)
                             stat_tail = (err_tail @ weights) * tail_mult
                             bin_losses.append(stat_tail.mean().unsqueeze(0))
+                            bin_weights.append(n_global_t.new_tensor([tail_mult]))
 
                     if not bin_losses:
                         return proj_f.sum() * 0.0
-                    return torch.cat(bin_losses, dim=0).mean()
+                    all_losses = torch.cat(bin_losses, dim=0)
+                    all_weights = torch.cat(bin_weights, dim=0)
+                    return (all_losses * all_weights).sum() / all_weights.sum().clamp_min(1.0)
 
                 valid_proj = proj_f[m]  # (n_local, D)
                 n_local = int(valid_proj.size(0))

@@ -355,3 +355,41 @@ def test_gate3_seqenc_variant_variable_dt_forward_backward():
     unused = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
     assert unused == [], f"Unused trainable parameters: {unused}"
     assert model.dt_action_queues.get_queue(2, min_samples=1) is not None
+
+
+def test_masked_sigreg_variable_k2_n_act_weighted_parity():
+    torch.manual_seed(42)
+    B, T, D = 128, 16, 192
+    vm1 = torch.ones((B, T), dtype=torch.bool)
+    vm2_fixed = torch.ones((B, 6), dtype=torch.bool)
+    _, _, cm_var, _ = sample_variable_dt_spans(
+        vm1, dt_min=2, dt_max=4, homo_prob=0.5, generator=torch.Generator().manual_seed(42)
+    )
+
+    sigreg = SIGReg(knots=17, num_proj=256, n_min=16)
+    A = sigreg._sample_projections(D, torch.device("cpu"))
+
+    # Unpadded 3D mask remains exact match to baseline (T, B, D) SIGReg
+    z_unpad = torch.randn(B, 6, D) * 0.9 + 0.1
+    l_unpad_masked = sigreg(z_unpad, mask=vm2_fixed, proj_matrix=A)
+    l_unpad_base = sigreg(z_unpad.transpose(0, 1), proj_matrix=A)
+    assert torch.allclose(l_unpad_masked, l_unpad_base, atol=1e-5, rtol=1e-5)
+
+    # Variable K_2 at init-like std=0.2 stays >= 0.88x of fixed-stride s=3 (previously ~0.77x)
+    z_fix_init = torch.randn(B, 6, D) * 0.2
+    z_var_init = torch.randn(B, cm_var.size(1), D) * 0.2
+    l_fix_init = float(sigreg(z_fix_init, mask=vm2_fixed, proj_matrix=A).item())
+    l_var_init = float(sigreg(z_var_init, mask=cm_var, proj_matrix=A).item())
+    assert l_var_init / l_fix_init >= 0.88, (
+        f"Expected init-like variable-K2 SIGReg >= 0.88x fixed, got {l_var_init / l_fix_init:.4f}"
+    )
+
+    # Variable K_2 at trained-like std=0.9, shift=0.1 matches fixed-stride s=3 (~1.0x)
+    z_fix_ep3 = torch.randn(B, 6, D) * 0.9 + 0.1
+    z_var_ep3 = torch.randn(B, cm_var.size(1), D) * 0.9 + 0.1
+    l_fix_ep3 = float(sigreg(z_fix_ep3, mask=vm2_fixed, proj_matrix=A).item())
+    l_var_ep3 = float(sigreg(z_var_ep3, mask=cm_var, proj_matrix=A).item())
+    ratio_ep3 = l_var_ep3 / l_fix_ep3
+    assert 0.95 <= ratio_ep3 <= 1.08, (
+        f"Expected trained-like variable-K2 SIGReg ~1.0x fixed, got {ratio_ep3:.4f}"
+    )

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 import sys
 from typing import Any
@@ -400,6 +401,321 @@ def _gd_landscape_audit(
     return out
 
 
+def _resolve_l2_dts(model: torch.nn.Module) -> list[int]:
+    """Return integer Level-2 strides to audit (all [dt_min..dt_max] for variable-dt, else fixed stride)."""
+    if getattr(model, "duration_embed", None) is not None:
+        span_cfg = getattr(model, "span_cfg", None) or {}
+        dt_min = int(span_cfg.get("dt_min", 2))
+        dt_max = int(span_cfg.get("dt_max", 4))
+        return list(range(dt_min, dt_max + 1))
+    jepa2 = _get_level(model, 2)
+    return [max(1, int(getattr(jepa2, "temporal_stride", 2)))]
+
+
+def _l2_max_ctx(jepa2: torch.nn.Module) -> int:
+    pred_mod = getattr(jepa2.predictor, "predictor", jepa2.predictor)
+    if bool(getattr(pred_mod, "use_rope", False)):
+        return _predictor_max_ctx(jepa2, default=32)
+    return 1
+
+
+def _get_l2_action_queue(model: torch.nn.Module, dt: int) -> torch.Tensor | None:
+    dt_queues = getattr(model, "dt_action_queues", None)
+    if dt_queues is not None:
+        q = dt_queues.get_queue(dt)
+        if q is not None:
+            return q
+    jepa2 = _get_level(model, 2)
+    return jepa2.get_latent_action_queue() if hasattr(jepa2, "get_latent_action_queue") else None
+
+
+def _encode_l2_macro_actions(
+    model: torch.nn.Module,
+    a1_emb_seq: torch.Tensor,
+    dt: int,
+) -> torch.Tensor:
+    """Encode non-overlapping length-`dt` chunks of L1 action embeddings into L2 macro-actions."""
+    jepa2 = _get_level(model, 2)
+    ae = jepa2.action_encoder
+    out_dim = int(getattr(ae, "output_dim", 4))
+    max_chunk = getattr(ae, "max_chunk", None)
+    if max_chunk is not None and int(dt) > int(max_chunk):
+        raise ValueError(
+            f"Requested Level-2 audit dt={dt} exceeds action_encoder.max_chunk={int(max_chunk)}."
+        )
+    k_trans = max(0, (int(a1_emb_seq.size(0)) - 1) // int(dt))
+    if k_trans <= 0:
+        return a1_emb_seq.new_zeros((0, out_dim))
+    segs = a1_emb_seq[: k_trans * int(dt)].reshape(k_trans, int(dt), -1)
+    if hasattr(ae, "forward_prefix"):
+        return ae.forward_prefix(segs)[:, -1, :]
+    return ae(segs.unsqueeze(0))[0]
+
+
+def _l2_predict_step_cond(
+    model: torch.nn.Module,
+    a2_seq: torch.Tensor,
+    dt: int,
+) -> torch.Tensor:
+    """Embed `(B, H, d_a2)` macro-actions and add `duration_embed(log(dt))` when present."""
+    jepa2 = _get_level(model, 2)
+    cond = jepa2.action_embed(a2_seq)
+    duration_embed = getattr(model, "duration_embed", None)
+    if duration_embed is not None:
+        log_dt = torch.full(
+            (a2_seq.size(0), a2_seq.size(1)),
+            math.log(max(1.0, float(dt))),
+            device=cond.device,
+            dtype=torch.float32,
+        )
+        cond = cond + duration_embed(log_dt).to(dtype=cond.dtype)
+    return cond
+
+
+def _rollout_l2(
+    model: torch.nn.Module,
+    z0_l2: torch.Tensor,
+    a2_seq: torch.Tensor,
+    dt: int,
+) -> torch.Tensor:
+    """Autoregressively roll out Level 2 from `z0_l2` `(B, D_2)` over `a2_seq` `(B, H, d_a2)`."""
+    jepa2 = _get_level(model, 2)
+    max_ctx = _l2_max_ctx(jepa2)
+    cond_seq = _l2_predict_step_cond(model, a2_seq, dt)
+    cur = z0_l2.unsqueeze(1)  # (B, 1, D_2)
+    for t in range(a2_seq.size(1)):
+        ctx_len = min(t + 1, max_ctx)
+        pred_next = jepa2.predict(cur[:, -ctx_len:], cond_seq[:, t + 1 - ctx_len : t + 1])[:, -1:]
+        cur = torch.cat([cur, pred_next], dim=1)
+    return cur
+
+
+def _compute_level2_rollout_metrics(
+    model: torch.nn.Module,
+    ep_z2: list[torch.Tensor],
+    ep_a1_emb: list[torch.Tensor],
+    *,
+    max_horizon: int = 12,
+) -> dict[str, Any]:
+    """Multi-step open-loop Level-2 rollout MSE & NMSE per active stride `dt`."""
+    dts = _resolve_l2_dts(model)
+    results: dict[str, Any] = {}
+
+    with torch.no_grad():
+        for dt in dts:
+            per_h_sq: dict[int, list[float]] = {h: [] for h in range(1, max_horizon + 1)}
+            var_accum: list[np.ndarray] = []
+
+            for z2_seq, a1_seq in zip(ep_z2, ep_a1_emb):
+                t_len = min(int(z2_seq.size(0)), int(a1_seq.size(0)))
+                k_trans = (t_len - 1) // dt
+                if k_trans < 1:
+                    continue
+                z2_sub = z2_seq[0 : k_trans * dt + 1 : dt]  # (k_trans + 1, D_2)
+                a2_gt = _encode_l2_macro_actions(model, a1_seq[:t_len], dt)
+                h_use = min(int(max_horizon), k_trans, int(a2_gt.size(0)))
+                if h_use < 1:
+                    continue
+                var_accum.append(z2_sub.detach().cpu().numpy())
+                cur = _rollout_l2(model, z2_sub[:1], a2_gt[:h_use].unsqueeze(0), dt)
+                for h in range(1, h_use + 1):
+                    mse_h = float(F.mse_loss(cur[0, h], z2_sub[h]).item())
+                    per_h_sq[h].append(mse_h)
+
+            if not var_accum:
+                results[f"dt{dt}"] = {
+                    "horizons": {},
+                    "mean_nmse": float("nan"),
+                    "h1_mse": float("nan"),
+                    "h1_nmse": float("nan"),
+                }
+                continue
+
+            all_z2 = np.concatenate(var_accum, axis=0)
+            z2_var = max(float(np.var(all_z2)), 1e-8)
+            horizons: dict[str, dict[str, float | int]] = {}
+            nmses: list[float] = []
+            for h, vals in per_h_sq.items():
+                if vals:
+                    mse = float(np.mean(vals))
+                    nmse = mse / z2_var
+                    horizons[str(h)] = {"mse": mse, "nmse": nmse, "count": len(vals)}
+                    nmses.append(nmse)
+            h1 = horizons.get("1", {})
+            results[f"dt{dt}"] = {
+                "horizons": horizons,
+                "mean_nmse": float(np.mean(nmses)) if nmses else float("nan"),
+                "h1_mse": float(h1["mse"]) if "mse" in h1 else float("nan"),
+                "h1_nmse": float(h1["nmse"]) if "nmse" in h1 else float("nan"),
+            }
+    return results
+
+
+def _level2_gd_landscape_audit(
+    model: torch.nn.Module,
+    ep_z2: list[torch.Tensor],
+    ep_a1_emb: list[torch.Tensor],
+    *,
+    horizon: int = 4,
+    gd_steps: int = 45,
+    lr: float = 0.1,
+    n_restarts: int = 16,
+    max_samples: int = 16,
+) -> dict[str, Any]:
+    """Audit Level-2 GD planning landscape per active stride `dt` against encoded GT macro-actions."""
+    dts = _resolve_l2_dts(model)
+    dev = next(model.parameters()).device
+    results: dict[str, Any] = {}
+
+    for dt in dts:
+        queue = _get_l2_action_queue(model, dt)
+        if torch.is_tensor(queue) and queue.numel() > 0:
+            q_f = queue.detach().to(device=dev, dtype=torch.float32)
+            q_size = int(q_f.size(0))
+            q_mean = q_f.mean(dim=0)
+            q_std = q_f.std(dim=0, unbiased=False).clamp_min(1e-4)
+            q_lo = torch.quantile(q_f, 0.02, dim=0)
+            q_hi = torch.quantile(q_f, 0.98, dim=0)
+            q_norm_mean = float(q_f.norm(dim=-1).mean().item())
+            q_std_mean = float(q_std.mean().item())
+            has_queue = True
+        else:
+            q_size = 0
+            q_mean = None
+            q_std = None
+            q_lo = None
+            q_hi = None
+            q_norm_mean = float("nan")
+            q_std_mean = float("nan")
+            has_queue = False
+
+        gen = torch.Generator(device="cpu").manual_seed(42 + int(dt))
+        horizons_used: list[int] = []
+        gt_norms: list[float] = []
+        gt_in_box: list[float] = []
+        cost_gt_list: list[float] = []
+        gd_final_list: list[float] = []
+        init_grad_norms: list[float] = []
+        cos_sims: list[float] = []
+        first_cos_sims: list[float] = []
+        gt_subgoal_mses: list[float] = []
+        gd_subgoal_mses: list[float] = []
+        sampled = 0
+
+        with torch.enable_grad(), sdpa_kernel(SDPBackend.MATH):
+            for z2_seq, a1_seq in zip(ep_z2, ep_a1_emb):
+                if sampled >= int(max_samples):
+                    break
+                t_len = min(int(z2_seq.size(0)), int(a1_seq.size(0)))
+                k_trans = (t_len - 1) // dt
+                if k_trans < 2:
+                    continue
+                h_use = min(int(horizon), k_trans)
+                with torch.no_grad():
+                    a2_gt = _encode_l2_macro_actions(model, a1_seq[:t_len], dt)[:h_use].detach()
+                    if a2_gt.size(0) < h_use:
+                        continue
+                    z2_sub = z2_seq[0 : h_use * dt + 1 : dt].detach()  # (h_use + 1, D_2)
+                    z0 = z2_sub[0].unsqueeze(0)  # (1, D_2)
+                    z1_true = z2_sub[1]
+                    goal = z2_sub[h_use]
+                    cur_gt = _rollout_l2(model, z0, a2_gt.unsqueeze(0), dt)
+                    c_gt = float(F.mse_loss(cur_gt[0, -1], goal).item())
+                    gt_sg_mse = float(F.mse_loss(cur_gt[0, 1], z1_true).item())
+                    gt_norms.append(float(a2_gt.norm(dim=-1).mean().item()))
+                    if has_queue and q_lo is not None and q_hi is not None:
+                        in_box = ((a2_gt >= q_lo) & (a2_gt <= q_hi)).all(dim=-1).float().mean().item()
+                        gt_in_box.append(float(in_box))
+
+                d_a2 = int(a2_gt.size(-1))
+                n_r = max(1, int(n_restarts))
+                if has_queue and q_mean is not None and q_std is not None:
+                    base_mean = q_mean.view(1, 1, d_a2)
+                    base_std = q_std.view(1, 1, d_a2)
+                else:
+                    base_mean = torch.zeros((1, 1, d_a2), device=dev, dtype=torch.float32)
+                    base_std = torch.ones((1, 1, d_a2), device=dev, dtype=torch.float32)
+
+                init = base_mean.expand(n_r, h_use, d_a2).clone()
+                if n_r > 1:
+                    noise = torch.randn((n_r - 1, h_use, d_a2), generator=gen, dtype=torch.float32).to(dev)
+                    init[1:] = init[1:] + noise * base_std
+                if has_queue and q_lo is not None and q_hi is not None:
+                    init.clamp_(min=q_lo.view(1, 1, d_a2), max=q_hi.view(1, 1, d_a2))
+
+                a_opt = init.detach().requires_grad_(True)
+                opt = torch.optim.AdamW([a_opt], lr=lr)
+                z0_r = z0.expand(n_r, -1)
+                goal_r = goal.unsqueeze(0).expand(n_r, -1)
+                init_gn = 0.0
+
+                for step in range(int(gd_steps)):
+                    opt.zero_grad()
+                    cur = _rollout_l2(model, z0_r, a_opt, dt)
+                    per_r_cost = (cur[:, -1] - goal_r).square().mean(dim=-1)
+                    per_r_cost.sum().backward()
+                    if step == 0 and a_opt.grad is not None:
+                        init_gn = float(a_opt.grad.detach().reshape(n_r, -1).norm(dim=-1).mean().item())
+                    opt.step()
+                    if has_queue and q_lo is not None and q_hi is not None:
+                        with torch.no_grad():
+                            a_opt.data.clamp_(min=q_lo.view(1, 1, d_a2), max=q_hi.view(1, 1, d_a2))
+
+                with torch.no_grad():
+                    cur_final = _rollout_l2(model, z0_r, a_opt, dt)
+                    final_costs = (cur_final[:, -1] - goal_r).square().mean(dim=-1)
+                    best_idx = int(torch.argmin(final_costs).item())
+                    best_c = float(final_costs[best_idx].item())
+                    best_a = a_opt[best_idx].detach()
+                    gd_sg_mse = float(F.mse_loss(cur_final[best_idx, 1], z1_true).item())
+                    cos_all = float(
+                        F.cosine_similarity(
+                            best_a.reshape(1, -1), a2_gt.reshape(1, -1), eps=1e-8
+                        ).item()
+                    )
+                    cos_first = float(
+                        F.cosine_similarity(
+                            best_a[:1], a2_gt[:1], eps=1e-8
+                        ).item()
+                    )
+
+                horizons_used.append(h_use)
+                cost_gt_list.append(c_gt)
+                gd_final_list.append(best_c)
+                init_grad_norms.append(init_gn)
+                cos_sims.append(cos_all)
+                first_cos_sims.append(cos_first)
+                gt_subgoal_mses.append(gt_sg_mse)
+                gd_subgoal_mses.append(gd_sg_mse)
+                sampled += 1
+
+        cost_gt_mean = float(np.mean(cost_gt_list)) if cost_gt_list else float("nan")
+        gd_final_mean = float(np.mean(gd_final_list)) if gd_final_list else float("nan")
+        gd_over_gt = (
+            float(gd_final_mean / max(cost_gt_mean, 1e-8))
+            if (np.isfinite(cost_gt_mean) and np.isfinite(gd_final_mean))
+            else float("nan")
+        )
+        results[f"dt{dt}"] = {
+            "n_audited": sampled,
+            "horizon_mean": float(np.mean(horizons_used)) if horizons_used else float("nan"),
+            "queue_size": q_size,
+            "queue_norm_mean": q_norm_mean,
+            "queue_std_mean": q_std_mean,
+            "gt_action_norm_mean": float(np.mean(gt_norms)) if gt_norms else float("nan"),
+            "gt_in_clip_box_frac": float(np.mean(gt_in_box)) if gt_in_box else float("nan"),
+            "cost_gt_mean": cost_gt_mean,
+            "gd_final_mean": gd_final_mean,
+            "gd_over_gt_ratio": gd_over_gt,
+            "init_grad_norm_mean": float(np.mean(init_grad_norms)) if init_grad_norms else float("nan"),
+            "gt_planned_cosine_mean": float(np.mean(cos_sims)) if cos_sims else float("nan"),
+            "first_action_cosine_mean": float(np.mean(first_cos_sims)) if first_cos_sims else float("nan"),
+            "gt_first_subgoal_mse_mean": float(np.mean(gt_subgoal_mses)) if gt_subgoal_mses else float("nan"),
+            "gd_first_subgoal_mse_mean": float(np.mean(gd_subgoal_mses)) if gd_subgoal_mses else float("nan"),
+        }
+    return results
+
+
 def _summarize_dt_list(dts: list[int]) -> dict[str, Any]:
     if not dts:
         return {
@@ -743,6 +1059,8 @@ def run_probe_latents(
     max_episodes: int = 40,
     max_horizon: int = 20,
     gd_steps: int = 30,
+    l2_gd_steps: int = 45,
+    l2_gd_horizon: int = 4,
     planning_compute_path: Path | None = None,
     out_path: Path | None = None,
 ) -> dict[str, Any]:
@@ -908,6 +1226,19 @@ def run_probe_latents(
         "gd_landscape_audit": gd_audit,
     }
 
+    if num_levels >= 2:
+        ep_z2 = [f[2]["post_proj"] for f in ep_feats]
+        report["level2_open_loop_rollout"] = _compute_level2_rollout_metrics(
+            model, ep_z2, ep_actions_emb
+        )
+        report["level2_gd_landscape_audit"] = _level2_gd_landscape_audit(
+            model,
+            ep_z2,
+            ep_actions_emb,
+            horizon=l2_gd_horizon,
+            gd_steps=l2_gd_steps,
+        )
+
     if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(report, indent=2))
@@ -923,6 +1254,8 @@ def main() -> None:
     parser.add_argument("--max-episodes", type=int, default=40)
     parser.add_argument("--max-horizon", type=int, default=20)
     parser.add_argument("--gd-steps", type=int, default=30)
+    parser.add_argument("--l2-gd-steps", type=int, default=45)
+    parser.add_argument("--l2-gd-horizon", type=int, default=4)
     parser.add_argument("--planning-compute", type=Path, default=None)
     parser.add_argument("--out", type=Path, default=None, help="Output JSON report path")
     args = parser.parse_args()
@@ -935,6 +1268,8 @@ def main() -> None:
         max_episodes=args.max_episodes,
         max_horizon=args.max_horizon,
         gd_steps=args.gd_steps,
+        l2_gd_steps=args.l2_gd_steps,
+        l2_gd_horizon=args.l2_gd_horizon,
         planning_compute_path=args.planning_compute,
         out_path=args.out,
     )
