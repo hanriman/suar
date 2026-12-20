@@ -4,6 +4,29 @@ Reverse-chronological record of every **design & implementation choice, mistake,
 
 ---
 
+## 2026-12-19 — Choice A Prep (`suar_l2_seqenc`), `MaskedSIGReg` Fix & Level-2 X-Ray Audit (`cc1b6d1`, `28eeb35`, `64aa24d`)
+
+### Findings & Implementation
+1. **`MaskedSIGReg` bin-dilution root cause confirmed & fixed (`h_jepa/loss.py`):**
+   - Explained the `loss_l2` inversion (`1.0335` vs `1.1150` despite `+37%` worse `pred_loss_level2`): before step 0, `suar_l2` already logged `sigreg_l2 = 47.31` vs `54.40` (`0.87×`); at Ep 3, `5.14` vs `5.75` (`0.89×`, `× 0.18 = -0.111`). Cause: variable `dt ∈ {2,3,4}` produces `k_max = 8` bins (`n_global_t ≈ [128,128,128,128,128,94,32,20]`) vs fixed `s=3`'s `6 × 128`, and the unweighted bin mean diluted the scalar loss and over-weighted tiny tail bins.
+   - Did **not** collapse latents (`erank_level2 = 30.68` vs `30.64`; `dim_std_level2 = 0.892` vs `0.903`).
+   - Replaced the unweighted bin mean with `n_act`-weighted averaging (`tail_mult = min(n_tail_global, b_global)`) preserving exact unpadded/DDP parity; added regression test in [test_suar_gate3_var_dt.py](../tests/test_suar_gate3_var_dt.py).
+2. **`SequenceEncoder` Variable-Δt Variant (`cc1b6d1`):**
+   - Added `fourroom_suar_l2_seqenc.yaml` (`type: sequence`, `max_chunk: 5`, `final_ln: false`) matching `1b_varclip_s3` identically so `variable_dt + duration_embed` is the sole difference from the control. Verified `0.00e+00` max abs diff vs unpadded `L=3` input under `padding_mask` in both `train` and `eval`.
+   - Also added Colab `L4` notebook [notebooks/colab/gate3_choice_a.ipynb](../notebooks/colab/gate3_choice_a.ipynb) (held in reserve pending free Kaggle `T4 x2` result).
+3. **Level-2 X-Ray & GD Landscape Audit (`28eeb35`):**
+   - Extended [scripts/probe_latents.py](../scripts/probe_latents.py) (previously Level-1 only for rollout/GD) with per-`dt` `level2_open_loop_rollout` (`h1_mse`, `h1_nmse`, `mean_nmse`) and `level2_gd_landscape_audit` (multi-start AdamW GD with queue stats/clip box, `cost_gt_mean`, `gd_final_mean`, `gd_over_gt_ratio`, `init_grad_norm_mean`, `gt_planned_cosine_mean`, `first_action_cosine_mean`, `gt_first_subgoal_mse_mean`, `gd_first_subgoal_mse_mean`, `gt_in_clip_box_frac`). Added [tests/test_probe_latents_l2.py](../tests/test_probe_latents_l2.py).
+4. **Kaggle `T4 x2` Option 1 Run Ready (`28eeb35`, `64aa24d`):**
+   - Prior `suar_l2` `.ckpt` was not kept in the metrics zip, so configured [notebooks/kaggle/fourroom_e2e_test.ipynb](../notebooks/kaggle/fourroom_e2e_test.ipynb) for the matched Choice A run: `ARMS_TO_RUN=["suar_l2_seqenc"]`, `250k`, `MAX_EPOCHS=7`, `EXTRA_EVAL_EPOCHS=[4]`, `EVAL_MODES=["suar", "suar_dt4"]`, `ENABLE_TROUBLE_FALLBACK=False`, `RUN_XRAY_PROBE=True`, `save_every_n_epochs=1`, and `ZIP_BEST_LAST_CKPT=True` (writes dedicated `*_best_last_ckpts.zip` via `ZIP_STORED`, deduplicated, with `normalizer.pt`, `config.yaml`, `ckpt_manifest.json`).
+   - Estimated runtime on Kaggle `T4 x2`: `~9.5–10.5 h` with Ep-4 eval (`~7.5–8.5 h` if `EXTRA_EVAL_EPOCHS=[]`). Note: full `1M / 5 ep` training alone would take `~9.3–10.0 h` (`~1.85–2.0 h/ep`), and `1M / 7 ep` `~11–14 h`.
+- **Verification:** `pytest` passed `39/39` tests (`test_suar_gate3_var_dt`, `test_probe_latents_l2`, `test_phase0_sigreg_ddp`, `test_phase1_varclip_loader`, `test_suar_gate1_solver`, `test_suar_gate2_topdown`); notebook JSON/AST and ckpt-zip deduplication verified.
+
+### Go / No-Go Bar (Locked Up Front)
+- **Go (keep Variable-Δt & scale to `1M` / Colab `L4`):** `suar_l2_seqenc` recovers near `1b_varclip_s3` at `dt=3` (`38.0%` at Ep 4; `46.0%` 7-ep ref) **and** `dt=4` improves FourRoom reach/SR (or compute at equal SR).
+- **No-Go (cut Variable-Δt & pivot to Option B `SuarSolver`):** Still trails badly at `dt=3` or `dt=4` yields no benefit → stop training Variable-Δt, add blind-periodic L2 refresh control, fix `s=2` calibration, and run `pusht_official_s2`.
+
+---
+
 ## 2026-12-19 — Gate 3 First Run (`suar_l2` FourRoom, `250k`, `4 ep`): Clean Training, `dt=2.0` Fallback Lock-In Bug Found
 
 ### Empirical Results (Kaggle `T4 x2`, `16-mixed`, `bs=64×2=128`, `seed=42`, `n=50`, `commit=c57469f`)

@@ -73,11 +73,13 @@ All runs used **identical** training budgets (`seed=42`, `max_epochs=4`, `bs=64�
 2. **Gate 3 (`suar_l2`) — `dt=2.0` lock-in found, *and* model gap remained (`p < 1e-5`, `19` vs. `0` at `dt=3`):**
    - With `enable_trouble_fallback=true` + `max_chunk_elapsed="auto"` + `k_stall=2`, **`88.6%` (`906/1,023`)** of per-env L2 calls locked onto `dt=2.0`, shrinking `H_cap=12` reach to `120` env steps.
    - Re-evaluating the exact same `suar_l2` checkpoint at `100%` `dt=3.0` (`enable_trouble_fallback=false`) still gave **`4.0%` (`2/50`)** SR (`stall=58.1%`).
-   - Training itself was healthy and monotonic with ordered per-$\Delta t$ MSE (`dt2=0.0901`, `dt3=0.1121`, `dt4=0.1343`) and lower `loss_l2` (`1.034` vs `1.115`), **but** at `250k / 4 ep` it lagged `1b_varclip_s3` by `+42%` `val_p1` (`0.0691`), `+41%` `val_p2(dt=3)` (`0.1121`), and stopped L2 GD early (`35.7` vs `45.9` iters).
+   - Training itself was healthy and monotonic with ordered per-$\Delta t$ MSE (`dt2=0.0901`, `dt3=0.1121`, `dt4=0.1343`), **but** at `250k / 4 ep` it lagged `1b_varclip_s3` by `+42%` `val_p1` (`0.0691`), `+41%` `val_p2(dt=3)` (`0.1121`), and stopped L2 GD early (`35.7` vs `45.9` iters).
+   - **Why `loss_l2` looked lower (`1.034` vs `1.115`):** Confirmed as `MaskedSIGReg` variable-`K_2` bin dilution — `sigreg_l2` was already `47.31` vs `54.40` (`0.87×`) at step 0 and `5.14` vs `5.75` (`0.89×`) at Ep 3 due to unweighted averaging across `8` variable-fill slots vs `6` full slots (`erank_level2` was unaffected: `30.68` vs `30.64`). Fixed with `n_act`-weighted bin averaging in [loss.py](../h_jepa/loss.py) (`28eeb35`).
 
 ---
 
-## 4. Current Decision Points
+## 4. Current Plan & Go / No-Go Bar
 
-1. **Option A (Isolate `suar_l2` failure):** Swap `CausalSegmentActionPooler` → `SequenceEncoder` (matching `1b_varclip_s3`) with `duration_embed`, and/or train longer (`7 ep`, `1M` on Colab `L4`) to separate under-training/action-encoder effects from variable-$\Delta t$ itself.
-2. **Option B (Focus on the proven win):** Drop the new training modifications, make `SuarSolver`'s calibration model-agnostic (fixing `s=2` sensitivity seen on `fourroom_official_s2`), and benchmark `SuarSolver` across **full FourRoom (`1a`/`1b`)** and **Push-T**.
+- **Active Next Run (Choice A, Option 1 — Kaggle `T4 x2`, commit `64aa24d`):** [notebooks/kaggle/fourroom_e2e_test.ipynb](../notebooks/kaggle/fourroom_e2e_test.ipynb) runs `suar_l2_seqenc` (proven `SequenceEncoder` + `variable_dt + duration_embed`, fixed `MaskedSIGReg`) on `250k`, `7 ep`, `seed=42`, `enable_trouble_fallback=false`, with automated L1+L2 X-Ray & Level-2 GD audits (`scripts/probe_latents.py`), `dt=3` (Ep 4 & Ep 7) + `dt=4` (Ep 7) evals, and a separate deduplicated `*_best_last_ckpts.zip` (+ `normalizer.pt`).
+  - **Go (scale Variable-$\Delta t$ to `1M` / Colab `L4`):** Closes the gap to `1b_varclip_s3` at `dt=3` (`38.0%` Ep-4 / `46.0%` 7-ep ref) **and** `dt=4` improves FourRoom reach/SR (or compute at equal SR).
+  - **No-Go (cut Variable-$\Delta t$, commit to Option B `SuarSolver`):** Still trails badly at `dt=3` or `dt=4` adds no benefit → add blind-periodic L2 refresh control, fix `s=2` calibration (`fourroom_official_s2`), and run `pusht_official_s2`.
